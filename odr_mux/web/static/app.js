@@ -1517,7 +1517,14 @@ async function dataEditor(s) {
           h("dt", null, "Packet addresses in the file"), h("dd", { class: "mono" }, Object.entries(r.addresses || {}).map(([a, n]) => `${a} (${n})`).join(", ") || "none"),
           h("dt", null, "Packets read"), h("dd", null, `${r.packets} (${r.padding} padding, ${r.crc_errors} CRC errors, ${r.data_groups} data groups)`),
           h("dt", null, "Packet sizes"), h("dd", { class: "mono" }, Object.entries(r.packet_sizes || {}).map(([k, n]) => `${k} bytes × ${n}`).join(", ")),
-          h("dt", null, "Last written"), h("dd", null, fmtAgo(r.mtime))) : null));
+          h("dt", null, "Last written"), h("dd", null, fmtAgo(r.mtime))) : null,
+        r.spi ? h("div", { class: "stack tight" }, h("h3", null, "Logos / programme info in the file"),
+          h("p", { class: "small muted" }, "A receiver only shows a logo when the ECC, EId and SId it is tied to match what the mux broadcasts."),
+          h("div", { class: "table-wrap" }, h("table", null,
+            h("thead", null, h("tr", null, h("th", null, "In the SPI file"), h("th", null, "ECC"), h("th", null, "EId"), h("th", null, "SId"), h("th", null, "Station in the mux"), h("th", null, ""))),
+            h("tbody", null, r.spi.services.map((x) => h("tr", null, h("td", null, x.name || "?"), h("td", { class: "mono" }, x.ecc || "-"), h("td", { class: "mono" }, x.eid || "-"),
+              h("td", { class: "mono" }, x.sid), h("td", null, x.station || h("span", { class: "muted" }, "none")),
+              h("td", null, x.ok ? h("span", { class: "chip green" }, icon("check"), "matches") : h("span", { class: "chip red" }, icon("alert"), "mismatch")))))))) : null));
       datOut.scrollIntoView({ behavior: "smooth", block: "nearest" });
     } catch (e) { clear(datOut); }
   } }));

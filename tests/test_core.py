@@ -455,6 +455,53 @@ def test_supervisor_percent_is_escaped_and_bare_percent_flagged():
     assert f'--gst-uri={url}' in prog.argv
 
 
+def _spi_stream(ens, services, address=1):
+    """Minimal SPI packet stream: one MOT body (data group type 4) holding a binary SI object."""
+    from odr_mux.datfile import _crc16
+
+    def el(tag, body):
+        return bytes([tag, len(body)]) + body
+
+    def name(t):
+        return el(0x11, el(0x01, t.encode()))
+    ens_body = el(0x80, bytes([ens[0]]) + ens[1].to_bytes(2, 'big'))
+    for nm, (ecc, eid, sid) in services:
+        bearer = el(0x2D, el(0x80, bytes([0x40, ecc]) + eid.to_bytes(2, 'big') + sid.to_bytes(2, 'big')))
+        ens_body += el(0x28, name(nm) + bearer)
+    si = bytes([0x03, 0xFE]) + (len(el(0x26, ens_body))).to_bytes(2, 'big') + el(0x26, ens_body)
+    seg = bytes([0x00 | (len(si) >> 8), len(si) & 0xFF]) + si
+    # data group: no ext, crc, segmented, user access; type 4; last segment 0; transport id 0x1234
+    # MSC data group: CRC + segment + user access flags, type 4 | continuity | last segment 0 |
+    # user access: transport id flag, length 2, transport id 0x1234
+    dg = bytes([0x40 | 0x20 | 0x10 | 4, 0x00, 0x80, 0x00, 0x12, 0x12, 0x34]) + seg
+    crc = _crc16(dg)
+    dg += bytes([crc >> 8, crc & 0xFF])
+    out, chunks = b'', [dg[i:i + 91] for i in range(0, len(dg), 91)]
+    for i, ch in enumerate(chunks):
+        first, last = i == 0, i == len(chunks) - 1
+        hdr = bytes([(3 << 6) | (1 << 4) | (first << 3) | (last << 2) | (address >> 8), address & 0xFF, len(ch)])
+        pkt = hdr + ch + bytes(96 - 2 - 3 - len(ch))
+        c = _crc16(pkt)
+        out += pkt + bytes([c >> 8, c & 0xFF])
+    return out
+
+
+def test_spi_logos_are_checked_against_the_mux():
+    from odr_mux.datfile import spi_services, spi_vs_mux
+    data = _spi_stream((0xE2, 0xFE0A), [('Good FM', (0xE2, 0xFE0A, 0xF505)), ('Wrong ECC', (0xF2, 0xFE0A, 0xF491)),
+                                        ('Gone FM', (0xE2, 0xFE0A, 0xF999))])
+    spi = spi_services(data, 1)
+    assert spi['ensemble'] == {'ecc': 0xE2, 'eid': 0xFE0A}
+    assert [s['name'] for s in spi['services']] == ['Good FM', 'Wrong ECC', 'Gone FM']
+    rows, problems = spi_vs_mux(spi, {'ecc': 0xE2, 'id': 0xFE0A},
+                                [{'label': 'Good', 'sid': 0xF505, 'ecc': None}, {'label': 'R1', 'sid': 0xF491, 'ecc': None}])
+    assert [r['ok'] for r in rows] == [True, False, False]
+    assert 'ECC F2 in the SPI file, E2 on air' in problems[0] and 'no service in the mux' in problems[1]
+    # a service with its own ECC is compared with that, not the ensemble's
+    rows, _ = spi_vs_mux(spi, {'ecc': 0xE2, 'id': 0xFE0A}, [{'label': 'R1', 'sid': 0xF491, 'ecc': 0xF2}])
+    assert rows[1]['ok']
+
+
 def test_auto_subchannel_id_is_taken_into_account():
     # odr-dabmux gives a subchannel without `id` the lowest free id from 1 up (never 0): with
     # stations on 1..19 the SPI subchannel (no id line in the mpbnl mux) gets 26 here, and a
