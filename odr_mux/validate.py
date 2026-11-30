@@ -26,7 +26,15 @@ def _free_port() -> int:
     return p
 
 
-def sandbox_config(text: str) -> str:
+def sandbox_config(text: str, tmpdir: Optional[str] = None, keep_open: Optional[list] = None) -> str:
+    """Rewrite a config so odr-dabmux can be test-run next to the live mux.
+
+    With ``tmpdir``, FIFO inputs get a FIFO of their own there: the real one may not exist yet (Apply
+    creates it, e.g. for a new DMB service) and reading the live one would steal frames from the
+    running mux. Missing input files get an empty stand-in for the same reason. The write ends of the
+    sandbox FIFOs are opened (O_RDWR) and appended to ``keep_open`` so a blocking open in odr-dabmux
+    doesn't hang; the caller closes them.
+    """
     doc = InfoDoc(text)
     gen = doc.section('general', create=True)
     gen.set('nbframes', '10')
@@ -43,6 +51,20 @@ def sandbox_config(text: str) -> str:
             d = split_uri(uri)
             if d and d['port']:
                 sc.set('inputuri', with_port(uri, _free_port()), quoted=True)
+        elif tmpdir and proto in ('fifo', 'file') and uri:
+            stand_in = os.path.join(tmpdir, f'input-{sc.key}')
+            if proto == 'fifo':
+                os.mkfifo(stand_in, 0o600)
+                fd = os.open(stand_in, os.O_RDWR | os.O_NONBLOCK)
+                if keep_open is not None:
+                    keep_open.append(fd)
+                else:
+                    os.close(fd)
+            elif not os.path.exists(uri):
+                open(stand_in, 'wb').close()
+            else:
+                continue
+            sc.set('inputuri', stand_in, quoted=True)
     outs = doc.section('outputs')
     if outs is not None:
         doc.root.remove(outs)
@@ -69,11 +91,14 @@ def check_with_dabmux(text: str, dabmux: Optional[str], timeout: int = 20) -> di
     """
     if not dabmux or not os.path.exists(dabmux):
         return {'ok': True, 'skipped': True, 'message': 'odr-dabmux not found here, so the config was not test-run.'}
-    try:
-        cfg = sandbox_config(text)
-    except Exception as e:
-        return {'ok': False, 'skipped': False, 'message': f'The config could not be parsed: {e}', 'log': ''}
+    fds: list = []
     with tempfile.TemporaryDirectory(prefix='odr-mux-check-') as d:
+        try:
+            cfg = sandbox_config(text, d, fds)
+        except Exception as e:
+            for fd in fds:
+                os.close(fd)
+            return {'ok': False, 'skipped': False, 'message': f'The config could not be parsed: {e}', 'log': ''}
         path = os.path.join(d, 'check.mux')
         with open(path, 'w', encoding='utf-8', errors='surrogateescape') as f:
             f.write(cfg)
@@ -110,6 +135,8 @@ def check_with_dabmux(text: str, dabmux: Optional[str], timeout: int = 20) -> di
             if proc.poll() is None:
                 proc.kill()
             proc.wait()
+            for fd in fds:
+                os.close(fd)
         log = '\n'.join(lines)
     if fatal:
         caught = next((l for l in lines if 'Caught' in l or ('ERROR' in l and 'exceeds' in l)), fatal)

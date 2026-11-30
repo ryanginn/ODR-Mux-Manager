@@ -1,6 +1,7 @@
 import glob
 import gzip
 import hashlib
+import os
 import shutil
 import struct
 from pathlib import Path
@@ -404,6 +405,31 @@ def test_dabmux_precheck_catches_bad_configs(tmp_path):
     assert check_with_dabmux(good, _DABMUX)['ok']
     bad = check_with_dabmux(good.replace('        id 1\n', '        id auto\n', 1), _DABMUX)
     assert not bad['ok'] and 'hexparse' in bad['message']
+
+
+def test_precheck_sandbox_uses_its_own_fifo_and_stand_in_files(tmp_path):
+    # a new DMB service's FIFO only exists after Apply, and reading the live FIFO would steal frames
+    # from the running mux: the test-run gets a FIFO of its own; a missing .dat gets an empty stand-in
+    import stat
+    from odr_mux.validate import sandbox_config
+    mux = (FIX / 'mpbnl' / 'conf.mux').read_text()
+    mux = mux.replace('/home/ryan/dab/local-SPI-generator/output/output.dat', '/nonexistent/output.dat')
+    mux = mux.replace('subchannels {', 'subchannels {\n    sub-dmb {\n        type dmb\n        bitrate 128\n'
+                      '        protection 3\n        inputproto fifo\n        inputuri "/nonexistent/dmb/x.fifo"\n'
+                      '        nonblock true\n    }', 1)
+    box = tmp_path / 'box'
+    box.mkdir()
+    fds = []
+    try:
+        out = InfoDoc(sandbox_config(mux, str(box), fds))
+    finally:
+        for fd in fds:
+            os.close(fd)
+    subs = out.section('subchannels')
+    fifo = subs.find('sub-dmb').get('inputuri')
+    assert fifo.startswith(str(box)) and stat.S_ISFIFO(os.stat(fifo).st_mode) and len(fds) == 1
+    dat = subs.find('sub-spi').get('inputuri')
+    assert dat.startswith(str(box)) and os.path.getsize(dat) == 0
 
 
 def test_auto_subchannel_id_is_taken_into_account():
