@@ -584,9 +584,10 @@ def put_data_service(sid):
     from ..dataservices import update_data_service as upd, set_attached
 
     def fn(p):
-        upd(p, sid, data)
+        # attachments first: the update may change the service id, and with it the key `sid`
         if 'attached' in data:
             set_attached(p, sid, data.get('attached') or [])
+        upd(p, sid, data)
         return []
     _edit(fn, f'edit data service {sid}')
     return jsonify(ok=True)

@@ -595,7 +595,22 @@ function route() {
     const target = location.hash;
     S.skipRoute = true;            // putting the old URL back fires hashchange: don't re-render for it
     location.hash = S.currentHash;
-    const go = () => { DIRTY.clear(); location.hash = target; };
+    const from = S.currentHash;
+    const go = () => {
+      DIRTY.clear();
+      // a save can rename the page it was on (a new SId changes #/stations/<SId>/...): follow the
+      // rename, or the next page asks for the old id and gets "not found"
+      let dest = target;
+      if (location.hash !== from) {
+        const a = from.split("/"), b = location.hash.split("/"), t = target.split("/");
+        const diff = a.map((x, i) => (x !== b[i] ? i : -1)).filter((i) => i >= 0);
+        if (diff.length >= 1 && diff[0] < t.length && t[diff[0]] === a[diff[0]] && t.slice(0, diff[0]).join("/") === a.slice(0, diff[0]).join("/")) {
+          t[diff[0]] = b[diff[0]];
+          dest = t.join("/");
+        }
+      }
+      if (location.hash === dest) route(); else location.hash = dest;
+    };
     const m = modal({ title: "Unsaved changes",
       body: h("p", null, "You changed fields on this page without saving them. Save them to the draft first, or throw them away?"),
       foot: [btn("Stay here", { onclick: () => m.close() }),
