@@ -120,3 +120,31 @@ def test_network_change_reverts_unless_confirmed(tmp_path):
     assert not cfgmod.confirm_network(cfg, 'wrong')
     assert cfgmod.confirm_network(cfg, tok)
     assert cfgmod.startup_pending(cfg) is None
+
+
+def test_changing_service_ids_keeps_working(tmp_path):
+    # a new SId changes the station key: the data-service save (which also updates the attached
+    # stations) and the station save must not look the old key up afterwards ("not found")
+    root = tmp_path / 'dab'
+    shutil.copytree(FIX / 'mpbnl', root)
+    state = tmp_path / 'state'
+    state.mkdir()
+    cfg = dict(cfgmod.DEFAULTS)
+    cfg.update(_path=str(tmp_path / 'config.json'), state_dir=str(state), project_root=str(root),
+               mux_path=str(root / 'conf.mux'), supervisor_paths=[str(root / 'supervisor' / 'ODR-encoders.conf')],
+               run_commands=False, check_fs=False, validate_with_dabmux=False)
+    db.init(str(state / 'manager.db'))
+    (state / 'setup-token').write_text('tok123')
+    app = create_app(cfg, Workspace(cfg), None)
+    app.test_client().post('/api/setup', json={'token': 'tok123', 'username': 'admin', 'password': 'a-long-password-1'}, headers=H)
+    a, ah = login(app, 'admin', 'a-long-password-1')
+    sts = a.get('/api/stations').json['stations']
+    data = next(s for s in sts if s['kind'] == 'data')
+    audio = next(s for s in sts if s['kind'] == 'audio')
+    r = a.put(f'/api/data-services/{data["id"]}', json={'service': {'label': data['label'], 'id': '0xE1FFFF02', 'ecc': '0xE1'},
+                                                         'attached': []}, headers=ah)
+    assert r.status_code == 200, r.json
+    assert a.get('/api/stations/E1FFFF02').json['service']['ecc'] == '0xE1'
+    r = a.put(f'/api/stations/{audio["id"]}', json={'service': {'label': audio['label'], 'id': '0x2FE1', 'ecc': '0xE1'}}, headers=ah)
+    assert r.status_code == 200 and r.json['id'] == '2FE1'
+    assert a.get('/api/stations/2FE1').json['service']['ecc'] == '0xE1'
