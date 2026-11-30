@@ -13,6 +13,7 @@ from .encoders import Args, codec_of, tool_of, audio_outputs
 from .infofile import parse_int, split_uri
 from .project import Project, AUDIO_TYPES
 from .secrets import has_secret
+from .supervisor_conf import sup_bad_percent
 from .textfix import check_label, looks_mojibake
 
 
@@ -220,6 +221,12 @@ def check(project: Project, check_fs: bool = False, manager_port: int | None = N
         log = p.get('stdout_logfile')
         if log and t in ('audioenc', 'padenc') and p.program not in Path(log).name:
             out.append(_issue('warning', 'log-name', f'{p.program} logs to {Path(log).name}, which does not match its name.', fix='fix-log-names', program=p.program))
+        bad = [e.key for e in p.entries if not e.is_comment and e.value and sup_bad_percent(e.value)]
+        if bad:
+            out.append(_issue('error', 'supervisor-percent',
+                              f'{p.program}: {", ".join(bad)} contains a bare "%" (e.g. "%3d" in a stream URL). Supervisor reads % '
+                              f'as a format code and refuses to start with this file; it has to be written "%%".',
+                              fix='escape-percent', program=p.program))
         e = p.entry('command')
         if e and e.raw:
             for line in e.raw[1:]:
@@ -322,6 +329,15 @@ def apply_fix(project: Project, fix: str):
                 a.set('bitrate', str(st['bitrate']))
                 prog.argv = a.to_argv()
                 changed.append(f'{st["audio_program"]}: bitrate {st["encoder"]["bitrate"]} -> {st["bitrate"]}')
+    elif fix == 'escape-percent':
+        from .supervisor_conf import sup_escape
+        for p in project.programs():
+            for e in [e for e in p.entries if not e.is_comment and e.value and sup_bad_percent(e.value)]:
+                if e.key == 'command':
+                    p.argv = p.argv          # re-written with every literal % escaped
+                else:
+                    p.set(e.key, sup_escape(e.value))
+                changed.append(f'{p.program}.{e.key}')
     elif fix == 'fix-log-names':
         for p in project.programs():
             log = p.get('stdout_logfile')

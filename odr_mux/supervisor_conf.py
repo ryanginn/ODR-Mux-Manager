@@ -81,7 +81,9 @@ class Section:
     # --------------------------------------------------------------- command
     @property
     def argv(self) -> List[str]:
-        cmd = self.get('command', '')
+        # supervisor expands %(name)s in values, so a literal % is written %% (e.g. "%3d" in an
+        # HLS URL); argv holds the real arguments
+        cmd = sup_unescape(self.get('command', ''))
         try:
             return shlex.split(cmd.replace('\n', ' '))
         except ValueError:
@@ -94,6 +96,7 @@ class Section:
         if not argv:
             self.set('command', None)
             return
+        argv = [sup_escape(a) for a in argv]
         lines = [shlex.quote(argv[0])]
         i = 1
         while i < len(argv):
@@ -134,6 +137,30 @@ class Section:
 
     def dirty(self):
         return self.header_raw is None or self.name != self._orig_name or any(e.dirty() for e in self.entries)
+
+
+# a supervisor expansion such as %(here)s, %(ENV_HOME)s or %(process_num)02d
+SUP_EXPANSION = re.compile(r'%\([A-Za-z_][A-Za-z0-9_]*\)[-#0 +]*\d*(?:\.\d+)?[a-zA-Z]')
+
+
+def sup_escape(s: str) -> str:
+    """Escape a literal % for a supervisor value; keep %(name)s expansions."""
+    out, i = [], 0
+    for m in SUP_EXPANSION.finditer(s):
+        out.append(s[i:m.start()].replace('%', '%%'))
+        out.append(m.group(0))
+        i = m.end()
+    out.append(s[i:].replace('%', '%%'))
+    return ''.join(out)
+
+
+def sup_unescape(s: str) -> str:
+    return s.replace('%%', '%')
+
+
+def sup_bad_percent(s: str) -> bool:
+    """True if supervisor would reject this value: a % that is neither %% nor an expansion."""
+    return '%' in SUP_EXPANSION.sub('', s.replace('%%', ''))
 
 
 def _q(s: str) -> str:

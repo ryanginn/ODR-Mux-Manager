@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from odr_mux import checker, cu, dataservices, ops, renumber
-from odr_mux.encoders import Args, effective_codec, set_input
+from odr_mux.encoders import Args, effective_codec, set_input, tool_of
 from odr_mux.infofile import InfoDoc
 from odr_mux.project import Project
 from odr_mux.secrets import mask, unmask, has_secret
@@ -430,6 +430,29 @@ def test_precheck_sandbox_uses_its_own_fifo_and_stand_in_files(tmp_path):
     assert fifo.startswith(str(box)) and stat.S_ISFIFO(os.stat(fifo).st_mode) and len(fds) == 1
     dat = subs.find('sub-spi').get('inputuri')
     assert dat.startswith(str(box)) and os.path.getsize(dat) == 0
+
+
+def test_supervisor_percent_is_escaped_and_bare_percent_flagged():
+    # supervisor expands %(name)s in values, so "%3d" in an HLS URL must be written "%%3d" or
+    # supervisord refuses the whole file ("%d format: a real number is required, not dict")
+    from odr_mux.supervisor_conf import SupervisorFile, sup_bad_percent
+    url = 'http://x.akamaized.net/a/b-audio%3d320000.norewind.m3u8'
+    f = SupervisorFile('')
+    sec = f.add_program('enc', {'stdout_logfile': '%(here)s/enc.log'}, argv=['/usr/local/bin/odr-audioenc', f'--gst-uri={url}'])
+    text = f.dumps()
+    assert '%%3d' in text and '%(here)s' in text
+    again = SupervisorFile(text).sections[0]
+    assert again.argv[1] == f'--gst-uri={url}'
+    assert not any(sup_bad_percent(e.value) for e in again.entries if e.value)
+    # an existing file with a bare % is reported, and the fix escapes it
+    p = Project.load(MPBNL)
+    prog = next(x for x in p.programs() if tool_of(x.argv) == 'audioenc')
+    prog.set('command', prog.get('command') + f'\n --gst-uri={url}')
+    issues = [i for i in checker.check(p, check_fs=False) if i['code'] == 'supervisor-percent']
+    assert issues and issues[0]['severity'] == 'error'
+    checker.apply_fix(p, 'escape-percent')
+    assert not [i for i in checker.check(p, check_fs=False) if i['code'] == 'supervisor-percent']
+    assert f'--gst-uri={url}' in prog.argv
 
 
 def test_auto_subchannel_id_is_taken_into_account():
