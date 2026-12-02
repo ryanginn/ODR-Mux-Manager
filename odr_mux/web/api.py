@@ -603,7 +603,27 @@ def inspect_dat(sid):
         raise ApiError('Data service not found.', 404)
     path = (st['subchannel'] or {}).get('inputuri') or ''
     addr = (st['component'] or {}).get('address')
-    return jsonify(inspect(path, addr))
+    out = inspect(path, addr)
+    if out.get('ok') or out.get('addresses'):
+        # SPI: check that the logos/EPG are tied to services the mux really broadcasts (ECC + EId + SId)
+        from ..datfile import spi_services, spi_vs_mux
+        p = ws().draft()
+        try:
+            with open(path, 'rb') as f:
+                data = f.read(4 * 1024 * 1024)
+            a = parse_int(addr) if addr is not None else None
+            spi = spi_services(data, a)
+        except (OSError, ValueError):
+            spi = None
+        if spi:
+            ens = p.ensemble()
+            svcs = [{'label': x.get('label'), 'sid': parse_int(x.get('id')), 'ecc': parse_int(x.get('ecc'))} for x in p.services()]
+            rows, problems = spi_vs_mux(spi, {'ecc': parse_int(ens.get('ecc')), 'id': parse_int(ens.get('id'))}, svcs)
+            out['spi'] = {'services': rows,
+                          'ensemble': f'{spi["ensemble"]["ecc"]:02X}.{spi["ensemble"]["eid"]:04X}' if spi.get('ensemble') else None}
+            out['problems'] = out.get('problems', []) + problems
+            out['ok'] = not out['problems']
+    return jsonify(out)
 
 
 @bp.get('/api/data-services/<sid>/attached')
