@@ -1141,13 +1141,33 @@ async function stationDetail(root, id, tab) {
     const bm = sel(sc["buffer-management"] || "prebuffering", [["prebuffering", "prebuffering"], ["timestamped", "timestamped"]], { disabled: ro });
     const buf = inp(sc.buffer || "", { type: "number", disabled: ro }), pre = inp(sc.prebuffering || "", { type: "number", disabled: ro });
     if (ro) { prot.prof.disabled = true; prot.lvl.disabled = true; }
+    // with a local encoder the codec is changed under Encoder & feed (encoder and subchannel together);
+    // an external feed has no encoder here, so the subchannel type is chosen directly
+    const canPick = s.feed !== "local" && (type === "audio" || type === "dabplus");
+    const typeSel = canPick ? sel(type, [["dabplus", "dabplus (DAB+)"], ["audio", "audio (MP2)"]], { disabled: ro }) : null;
+    if (typeSel) typeSel.addEventListener("change", () => {
+      const br = parseInt(bitrate.value), l = parseInt(prot.lvl.value);
+      const uep = (S.ref && S.ref.uep) || [];
+      if (typeSel.value === "audio") {
+        const lv = uep.some((x) => x.bitrate === br && x.level === l) ? l : 3;
+        if (uep.some((x) => x.bitrate === br && x.level === lv)) { prot.prof.value = "UEP"; prot.lvl.value = String(lv); }
+        else prot.prof.value = "EEP_A";
+      } else if (prot.prof.value === "UEP") {
+        prot.prof.value = br % 32 === 0 ? "EEP_B" : "EEP_A";
+        if (l > 4) prot.lvl.value = "4";
+      }
+      prot.calc();
+    });
+    const typeField = typeSel
+      ? field("Type", typeSel, { hint: "External feed: must match what the remote encoder sends (DAB+ or MP2)." })
+      : field("Type", h("input", { type: "text", value: `${type} (${type === "audio" ? "MP2" : type === "dabplus" ? "DAB+" : type})`, disabled: true }), { hint: "Change the codec under Encoder & feed." });
     put(body, h("div", { class: "card card-pad stack" },
-      h("div", { class: "grid-3" }, field("Type", h("input", { type: "text", value: `${type} (${type === "audio" ? "MP2" : type === "dabplus" ? "DAB+" : type})`, disabled: true }), { hint: "Change the codec under Encoder & feed." }),
+      h("div", { class: "grid-3" }, typeField,
         field("Bitrate (kbps)", bitrate), field("Subchannel id", scid)),
       prot.el,
       h("h3", null, "Input"), h("div", { class: "grid-2" }, field("Protocol", proto), field("URI", uri, { hint: "tcp://0.0.0.0:PORT for EDI, a file path for packet data." })),
       h("div", { class: "grid-3" }, field("Buffer management", bm), field("Buffer (frames)", buf), field("Prebuffering (frames)", pre)),
-      footer(() => save({ subchannel: { bitrate: bitrate.value, "protection-profile": prot.prof.value, protection: prot.lvl.value, id: scid.value, inputproto: proto.value, inputuri: uri.value,
+      footer(() => save({ subchannel: { ...(typeSel ? { type: typeSel.value } : {}), bitrate: bitrate.value, "protection-profile": prot.prof.value, protection: prot.lvl.value, id: scid.value, inputproto: proto.value, inputuri: uri.value,
         "buffer-management": bm.value, buffer: buf.value, prebuffering: pre.value } }))));
   }
   if (tab === "encoder") encoderTab(body, s, save, ro);
