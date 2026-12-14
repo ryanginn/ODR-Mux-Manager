@@ -888,6 +888,16 @@ def test_station_off_air_and_back_keeps_everything():
     if _DABMUX:
         from odr_mux.validate import check_with_dabmux
         assert check_with_dabmux(p.mux.dumps(), _DABMUX)['ok']
+    # editing a station while it is off air: a no-op edit leaves the file as it was
+    ops.take_off_air(p, '2495', 'yesterday')
+    text = p.mux.dumps()
+    ops.edit_off_air(p, '2495', lambda q: None)
+    assert p.mux.dumps() == text
+    ops.edit_off_air(p, '2495', lambda q: q.service(q.station('2495')['service_uid']).set('label', 'Edited', quoted=True))
+    assert p.station('2495') is None and ops.offair_stations(p)[0]['label'] == 'Edited'
+    assert ops.offair_stations(p)[0]['since'] == 'yesterday'
+    ops.put_on_air(p, '2495')
+    assert order(p) == ref and p.station('2495')['label'] == 'Edited'
 
 
 def test_scheduler_rename_window_and_regional_split(tmp_path):
