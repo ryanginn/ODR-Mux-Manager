@@ -671,3 +671,84 @@ def test_failed_live_change_falls_back_to_restart(tmp_path):
         assert any('restart is disabled' in l for l in r['log'])
     finally:
         rc.close()
+
+
+# ------------------------------------------------------------------ dynamic PTY
+def test_dynpty_path_and_rules():
+    from odr_mux.dynpty import DynPtyError, extract, map_value, validate
+    data = {'now': {'genre': 'News', 'n': 12}, 'items': [{'type': 'Chart Show'}]}
+    assert extract(data, 'now.genre') == 'News'
+    assert extract(data, 'items[0].type') == 'Chart Show' and extract(data, 'items.0.type') == 'Chart Show'
+    with pytest.raises(DynPtyError):
+        extract(data, 'now.missing')
+    conf = validate({'enabled': True, 'url': 'http://x/y', 'rules': [{'match': 'news', 'pty': 1}, {'match': 'chart*', 'pty': 10},
+                                                                     {'match': '10-14', 'pty': 4}], 'default': 'keep'})
+    assert map_value('NEWS', conf)[0] == 1
+    assert map_value('Chart Show', conf)[0] == 10
+    assert map_value(12, conf)[0] == 4
+    assert map_value('jazz', conf)[0] is None
+    assert map_value(25, {**conf, 'numbers': True})[0] == 25
+    assert map_value('jazz', {**conf, 'default': 'config'})[0] == 'config'
+    with pytest.raises(DynPtyError):
+        validate({'enabled': True, 'url': 'file:///etc/passwd'})
+
+
+def test_dynpty_poll_sets_pty_on_air(tmp_path):
+    import http.server
+    import json as _json
+    import threading
+    from odr_mux.dynpty import DynPty, validate
+    body = {'show': {'genre': 'sport'}}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            b = _json.dumps(body).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(b)
+
+        def log_message(self, *a):
+            pass
+    srv = http.server.HTTPServer(('127.0.0.1', 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    class RC(_FakeRC):
+        pty = '10'
+
+        def _run(self):  # answer 'get' with the current pty
+            while True:
+                try:
+                    c, _ = self.sock.accept()
+                except OSError:
+                    return
+                with c:
+                    c.sendall(b'banner\n> ')
+                    for line in c.makefile('rb'):
+                        line = line.decode().strip()
+                        if line == 'quit':
+                            break
+                        self.cmds.append(line)
+                        if line.startswith('get'):
+                            rep = self.pty
+                        else:
+                            if ' pty ' in line:
+                                self.pty = line.split()[-1]
+                            rep = 'ok'
+                        c.sendall(rep.encode() + b'> ')
+    rc = RC()
+    try:
+        ws, root = _live_ws(tmp_path, rc.port)
+        st = ws.live().stations()[0]
+        d = DynPty(ws, ws.cfg)
+        d.put(st['id'], validate({'enabled': True, 'url': f'http://127.0.0.1:{srv.server_port}/x', 'path': 'show.genre',
+                                  'rules': [{'match': 'sport', 'pty': 4}]}))
+        d.tick(wait=True)
+        assert d.status[st['id']]['pty'] == 4 and not d.status[st['id']]['error'], d.status
+        assert f"set {st['service_uid']} pty 4" in rc.cmds
+        n = len(rc.cmds)
+        d.tick(now=__import__('time').time() + 999, wait=True)      # same value: only a get, no set
+        assert not any(c.startswith('set') for c in rc.cmds[n:])
+    finally:
+        rc.close()
+        srv.shutdown()

@@ -76,13 +76,17 @@ def json_body():
     return data
 
 
-def create_app(cfg, workspace=None, monitor=None):
+def create_app(cfg, workspace=None, monitor=None, dynpty=None):
     app = Flask(__name__, static_folder=None)
     app.config.update(MAX_CONTENT_LENGTH=8 * 1024 * 1024, JSON_SORT_KEYS=False)
     app.json.sort_keys = False
     app.config['CFG'] = cfg
     app.config['WS'] = workspace
     app.config['MON'] = monitor
+    if dynpty is None and workspace is not None and cfg.get('state_dir'):
+        from ..dynpty import DynPty
+        dynpty = DynPty(workspace, cfg)
+    app.config['DYNPTY'] = dynpty
 
     if cfg.get('behind_proxy'):
         from werkzeug.middleware.proxy_fix import ProxyFix

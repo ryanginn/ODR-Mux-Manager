@@ -1127,7 +1127,8 @@ async function stationDetail(root, id, tab) {
       h("h3", null, "Announcement support"), h("p", { class: "small muted" }, "Which announcement types this service takes part in (FIG 0/18), and in which clusters. Clusters are defined under Announcements."),
       h("div", { class: "check-grid" }, annBoxes.map((b) => b.el)), field("Clusters", clusters, { hint: "Comma separated cluster ids." }),
       footer(() => save({ service: { label: label.value, shortlabel: short.value, id: sid.value, ecc: ecc.value, pty: pty.value, "pty-sd": ptysd.value, language: lang.value,
-        announcements: { types: ANN.filter((a, i) => annBoxes[i].box.checked), clusters: clusters.value } } }))));
+        announcements: { types: ANN.filter((a, i) => annBoxes[i].box.checked), clusters: clusters.value } } }))),
+      s.service_uid ? dynPtyCard(id, ro) : null);
   }
   if (tab === "audio") {
     const type = sc.type;
@@ -1696,6 +1697,66 @@ async function withProgress(title, promise) {
   };
   tick();
   try { return await promise; } finally { stop = true; back.remove(); }
+}
+
+/* dynamic PTY: the manager polls a JSON API and sets the PTY on air */
+function dynPtyCard(id, ro) {
+  const el = h("div", { class: "card card-pad stack mt" }, h("h3", null, "Dynamic PTY"), h("p", { class: "muted small" }, "Loading…"));
+  const url = `/api/stations/${encodeURIComponent(id)}/dynpty`;
+  const ptyOpts = PTY.map((p, i) => [i, `${i} ${p}`]);
+  (async () => {
+    let r;
+    try { r = await api("GET", url, undefined, { quiet: true }); } catch (e) { clear(el).appendChild(h("p", { class: "muted" }, "Not available.")); return; }
+    const c = r.config;
+    const on = toggle("Set this station's PTY from a JSON API", !!c.enabled, { disabled: ro });
+    const u = inp(c.url, { class: "mono", placeholder: "https://example.org/nowplaying.json", disabled: ro });
+    const path = inp(c.path, { class: "mono", placeholder: "now.genre or items[0].type", disabled: ro });
+    const every = inp(c.interval || 30, { type: "number", min: 5, max: 3600, disabled: ro });
+    const nums = toggle("If no rule matches and the value is a number 0–31, use it as the PTY", !!c.numbers, { disabled: ro });
+    const dflt = sel(String(c.default ?? "config"), [["config", "the PTY set on the Service tab"], ["keep", "leave the PTY as it is"], ...ptyOpts.map(([i, l]) => [String(i), l])], { disabled: ro });
+    const rows = h("div", { class: "stack" });
+    const addRow = (m = "", p = 0) => {
+      const mi = inp(m, { placeholder: "news, chart*, 10-14", disabled: ro }), ps = sel(p, ptyOpts, { disabled: ro });
+      const row = h("div", { class: "row dynpty-rule" }, h("span", { class: "grow" }, mi), h("span", { class: "muted" }, "→"), ps,
+        ro ? null : iconBtn("trash", "Remove rule", () => { row.remove(); DIRTY.add(saveBtn); }));
+      row._get = () => ({ match: mi.value, pty: parseInt(ps.value) });
+      rows.appendChild(row);
+    };
+    (c.rules || []).forEach((x) => addRow(x.match, x.pty));
+    const result = h("div");
+    const showStatus = (st) => {
+      clear(result);
+      if (!st) return;
+      result.appendChild(h("div", { class: "banner " + (st.error ? "red" : "green") }, icon(st.error ? "alert" : "check"),
+        h("div", { class: "grow" }, st.error ? `Last poll ${fmtDate(st.ts)}: ${st.error}` :
+          `Last poll ${fmtDate(st.ts)}: value “${st.value ?? ""}” → ${st.pty == null ? "unchanged" : `PTY ${st.pty} ${PTY[st.pty] || ""}`} (${st.why})`)));
+    };
+    showStatus(r.status);
+    const payload = () => ({ enabled: on.box.checked, url: u.value, path: path.value, interval: every.value, numbers: nums.box.checked,
+      default: dflt.value, rules: [...rows.children].map((x) => x._get()) });
+    const saveBtn = btn("Save dynamic PTY", { cls: "primary", onclick: async () => {
+      try { const x = await api("PUT", url, payload()); toast(x.config.enabled ? "Saved. The PTY follows the API from now on, without a restart." : "Saved.", "ok"); showStatus(x.status); } catch (e) { /* toasted */ }
+    } });
+    const testBtn = btn("Test", { cls: "ghost", icon: "zap", onclick: async () => {
+      try {
+        const x = await api("POST", url + "/test", payload());
+        clear(result).appendChild(x.ok
+          ? h("div", { class: "banner green" }, icon("check"), h("div", { class: "grow" }, `The API says “${x.value ?? ""}” → `, h("b", null, x.pty == null ? "no change" : `PTY ${x.pty} ${x.name || ""}`), ` (${x.why}). Nothing was changed on air.`))
+          : h("div", { class: "banner red" }, icon("alert"), h("div", { class: "grow" }, x.error)));
+      } catch (e) { /* toasted */ }
+    } });
+    put(clear(el), h("h3", null, "Dynamic PTY"),
+      h("p", { class: "small muted" }, "The manager reads a value from your JSON API (for example the genre of the show on air) and sets the PTY live through the odr-dabmux remote control. Nothing restarts and the mux file keeps the PTY from above."),
+      on.el,
+      h("div", { class: "grid-3" }, h("div", { style: "grid-column: span 2" }, field("API URL", u)), field("Check every (seconds)", every)),
+      field("Where the value is in the JSON", path, { hint: "Dots for objects, [n] for lists. Empty = the whole response is the value." }),
+      h("h4", null, "Rules"), h("p", { class: "small muted" }, "First match wins. Matching ignores upper/lower case; * and ? are wildcards; 10-14 matches numbers in that range."),
+      rows, ro ? null : h("div", null, btn("Add rule", { cls: "ghost sm", icon: "plus", onclick: () => addRow() })),
+      nums.el, field("When nothing matches", dflt),
+      result,
+      ro ? null : h("div", { class: "row" }, h("span", { class: "spacer" }), testBtn, saveBtn));
+  })();
+  return el;
 }
 
 async function pageChanges(root) {

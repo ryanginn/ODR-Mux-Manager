@@ -579,3 +579,8 @@ details summary { cursor: pointer; padding: 6px 0; }
 .cu-tip-k { color: var(--accent-2); font-weight: 650; }
 .cu-tip-cu { color: var(--green); font-weight: 650; }
 .cu-tip-sep { width: 1px; height: 14px; background: var(--border-strong); }
+
+/* dynamic PTY rules */
+.dynpty-rule { gap: 8px; align-items: center; }
+.dynpty-rule .grow input { width: 100%; }
+.dynpty-rule select { width: auto; min-width: 180px; }

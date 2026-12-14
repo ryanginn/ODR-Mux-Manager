@@ -69,7 +69,11 @@ def cmd_serve(args):
                 oa.start()
         except Exception as e:  # on-air decoding is optional
             print(f'on-air decoder disabled: {e}', file=sys.stderr)
-    app = create_app(cfg, ws, mon)
+    from .dynpty import DynPty
+    dyn = DynPty(ws, cfg)
+    if not args.no_monitor:
+        dyn.start()
+    app = create_app(cfg, ws, mon, dyn)
     from cheroot import wsgi
     server = wsgi.Server((cfg['bind'], int(cfg['port'])), app, numthreads=16, request_queue_size=64)
     print(f'ODR Mux Manager listening on {cfg["bind"]}:{cfg["port"]}', file=sys.stderr)
@@ -79,6 +83,7 @@ def cmd_serve(args):
         pass
     finally:
         mon.stop()
+        dyn.stop()
         server.stop()
 
 

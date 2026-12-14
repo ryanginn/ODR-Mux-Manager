@@ -391,7 +391,61 @@ def get_station(sid):
 def put_station(sid):
     data = json_body()
     _edit(lambda p: ops.update_station(p, sid, data), f'edit station {sid}')
-    return get_station(data.get('service', {}).get('id') and _norm_sid(data['service']['id']) or sid)
+    new = data.get('service', {}).get('id') and _norm_sid(data['service']['id']) or sid
+    if new != sid and dyn():
+        dyn().rename(sid, new)
+    return get_station(new)
+
+
+# ---------------------------------------------------------------- dynamic PTY
+def dyn():
+    return current_app.config.get('DYNPTY')
+
+
+@bp.get('/api/stations/<sid>/dynpty')
+@require('viewer')
+def get_dynpty(sid):
+    from ..dynpty import PTY_NAMES
+    d = dyn()
+    conf = d.get(sid) if d else None
+    return jsonify(config=conf or {'enabled': False, 'url': '', 'path': '', 'rules': [], 'numbers': False,
+                                    'default': 'config', 'interval': 30},
+                   status=(d.status.get(sid) if d else None), names=PTY_NAMES)
+
+
+@bp.put('/api/stations/<sid>/dynpty')
+@require('editor')
+def put_dynpty(sid):
+    from ..dynpty import DynPtyError, validate
+    if not dyn():
+        raise ApiError('Dynamic PTY is not available.')
+    if ws().live().station(sid) is None and ws().draft().station(sid) is None:
+        raise ApiError('Station not found.', 404)
+    try:
+        conf = validate(json_body())
+    except DynPtyError as e:
+        raise ApiError(str(e))
+    dyn().put(sid, conf)
+    audit('station.dynpty', sid, {'enabled': conf['enabled'], 'url': conf['url']})
+    return get_dynpty(sid)
+
+
+@bp.post('/api/stations/<sid>/dynpty/test')
+@require('editor')
+def test_dynpty(sid):
+    from ..dynpty import DynPtyError, PTY_NAMES, evaluate, validate
+    try:
+        conf = validate({**json_body(), 'enabled': True})
+        r = evaluate(conf)
+    except DynPtyError as e:
+        return jsonify(ok=False, error=str(e))
+    pty = r['pty']
+    if pty == 'config':
+        st = ws().live().station(sid)
+        svc = st and st.get('service') or {}
+        pty = parse_int(svc.get('pty'), 0)
+    return jsonify(ok=True, value=r['value'], why=r['why'], pty=pty,
+                   name=PTY_NAMES[pty] if isinstance(pty, int) else None)
 
 
 def _norm_sid(v):
