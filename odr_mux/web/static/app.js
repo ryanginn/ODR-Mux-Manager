@@ -552,10 +552,9 @@ function renderShell() {
     nav.appendChild(h("div", { class: "nav-section" }, section));
     for (const [key, label, ic] of visible) nav.appendChild(h("a", { href: "#/" + key, "data-key": key }, icon(ic), h("span", null, label)));
   }
-  const monitor = h("div", { class: "monitor" });
   const shell = h("div", { class: "shell" + (S.collapsed ? " collapsed" : "") });
   const side = h("aside", { class: "side" }, brand(), nav,
-    h("div", { class: "side-foot" }, monitor,
+    h("div", { class: "side-foot" },
       h("div", { class: "user-card" },
         h("a", { class: "avatar", href: "#/account", title: "Account" }, initials(S.user.display_name || S.user.username)),
         h("div", { class: "who" }, h("b", { class: "ellipsis" }, S.user.display_name || S.user.username), h("span", null, ROLE_LABEL[S.user.role])),
@@ -572,7 +571,7 @@ function renderShell() {
     content);
   put(shell, side, main);
   app.appendChild(shell);
-  shellEls = { nav, monitor, crumbs, pending, content, shell };
+  shellEls = { nav, crumbs, pending, content, shell };
   side.addEventListener("click", (e) => { if (e.target.closest("a")) shell.classList.remove("mobile-nav"); });
   window.onhashchange = route;
   route();
@@ -1734,7 +1733,10 @@ async function pageChanges(root) {
       d.stale ? h("div", { class: "banner red" }, icon("alert"), "The files on disk changed since these edits started (someone edited them by hand). Applying will overwrite those changes. Discard the draft to start from the files on disk.") : null,
       h("div", { class: "row" }, h("h3", null, "Unapplied changes"), h("span", { class: "spacer" }),
         isEditor() ? btn("Discard", { cls: "ghost danger", icon: "trash", onclick: async () => { if (await confirmDialog("Throw away all unapplied changes?", { danger: true, okText: "Discard" })) { await api("POST", "/api/draft/discard", {}); pokeStatus(); route(); } } }) : null,
-        isEditor() ? btn("Apply now", { cls: "primary", icon: "zap", onclick: async () => { if (await confirmDialog("Write the files and reload supervisor / odr-dabmux as set in Settings (reread/update, or a full supervisor restart)? A backup is taken first.", { okText: "Apply" })) apply(); } }) : null),
+        isEditor() ? btn("Apply now", { cls: "primary", icon: "zap", onclick: async () => { if (await confirmDialog(d.plan && d.plan.live ? "Write the files and change it on air through the odr-dabmux remote control? Nothing restarts. A backup is taken first." : "Write the files and reload supervisor / odr-dabmux as set in Settings (reread/update, or a full supervisor restart)? A backup is taken first.", { okText: "Apply" })) apply(); } }) : null),
+      d.plan && d.plan.mux_changed ? (d.plan.live
+        ? h("div", { class: "banner green" }, icon("zap"), h("div", { class: "grow" }, h("b", null, "Goes on air live: odr-dabmux is not restarted. "), (d.plan.changes || []).join("; ")))
+        : h("div", { class: "banner amber" }, icon("alert"), h("div", { class: "grow" }, h("b", null, "odr-dabmux restarts on Apply"), d.plan.why ? ` (${d.plan.why}).` : ".", " Labels, PTY and linking changes on their own go on air without a restart."))) : null,
       h("ul", { class: "small" }, d.log.map((l) => h("li", null, `${fmtDate(l.ts)} · ${l.user}: ${l.summary}`))),
       fsOps.length ? h("div", { class: "banner amber" }, icon("folder"), h("div", { class: "grow" }, h("b", null, "Folder changes: "), h("ul", null, fsOps.map((o) => h("li", { class: "mono small" },
         o.op === "move_many" ? o.moves.map((mv) => `${mv.from} → ${mv.to}`).join("; ") : o.op === "archive" ? `archive ${o.path} → ${o.to}` : `${o.op} ${o.path}`))))) : null,
@@ -1863,6 +1865,8 @@ async function pageSettings(root) {
   const sudoMode = sel(s.supervisor_sudo || "auto", [["auto", "use sudo supervisorctl when the socket is root-only"], ["always", "always use sudo supervisorctl"], ["never", "never use sudo"]]);
   const run = toggle("Run supervisor / odr-dabmux commands on Apply", s.run_commands);
   const vdm = toggle("Test-run the new config through odr-dabmux before Apply writes it", s.validate_with_dabmux !== false);
+  const liveAp = toggle("Change labels, PTY and linking on air without restarting odr-dabmux", s.live_apply !== false);
+  const rcEp = f("dabmux_rc", { class: "mono", placeholder: "from the mux file (remotecontrol)" });
   const levels = sel(s.levels_source, [["dabmux", "odr-dabmux management port (no extra sockets)"], ["stats", "odr-audioenc --stats sockets"], ["both", "Both (encoder sockets when free)"]]);
   const mgmt = f("dabmux_mgmt", { class: "mono", placeholder: "from the mux file" }), onair = f("onair_edi", { class: "mono", placeholder: "auto" });
   const sdb = f("silence_db", { type: "number" }), ssec = f("silence_secs", { type: "number" });
@@ -1887,7 +1891,8 @@ async function pageSettings(root) {
       h("div", { class: "grid-2" }, field("After Apply", reloadMode, { hint: "Restarting the service briefly takes every station off air." }), field("Service restart command", restartCmd)),
       field("Restart odr-dabmux with", restart, { hint: "auto (a supervisor program running odr-dabmux), none, supervisor:<program>, systemd:<unit> or command:<shell command>." }),
       field("Permissions", sudoMode, { hint: "The default supervisor socket is root-only; the installer adds a sudoers rule so the manager can use sudo -n supervisorctl." }),
-      run.el, vdm.el),
+      run.el, vdm.el, liveAp.el,
+      field("odr-dabmux remote control", rcEp, { hint: "A telnet port (e.g. 12721) or tcp://127.0.0.1:12722. Empty = the remotecontrol section of the mux file." })),
     h("div", { class: "card card-pad stack mt" }, h("h3", null, "Monitoring"),
       h("div", { class: "grid-2" }, field("Audio levels from", levels), field("odr-dabmux management endpoint", mgmt)),
       h("div", { class: "grid-3" }, field("Silence below (dBFS)", sdb), field("…for (seconds)", ssec), field("On-air decoder (EDI output)", onair, { hint: "auto = the mux's EDI TCP output, off, or tcp://host:port." }))),
@@ -1901,7 +1906,7 @@ async function pageSettings(root) {
     h("div", { class: "row mt" }, h("span", { class: "spacer" }), btn("Save settings", { cls: "primary", onclick: async () => {
       try {
         await api("PUT", "/api/settings", { supervisor_socket: sock.value, supervisorctl: ctl.value, supervisor_conf: sconf.value, dabmux_restart: restart.value || "auto", run_commands: run.box.checked,
-          supervisor_reload: reloadMode.value, validate_with_dabmux: vdm.box.checked, supervisor_restart_cmd: restartCmd.value || "sudo -n systemctl restart supervisor", supervisor_sudo: sudoMode.value,
+          supervisor_reload: reloadMode.value, validate_with_dabmux: vdm.box.checked, live_apply: liveAp.box.checked, dabmux_rc: rcEp.value, supervisor_restart_cmd: restartCmd.value || "sudo -n systemctl restart supervisor", supervisor_sudo: sudoMode.value,
           levels_source: levels.value, dabmux_mgmt: mgmt.value, onair_edi: onair.value || "auto", silence_db: sdb.value, silence_secs: ssec.value, stats_dir: statsDir.value, encoder_user: encUser.value,
           tool_paths: Object.fromEntries(tools.map(([t, i]) => [t, i.value])) });
         toast("Saved.", "ok");

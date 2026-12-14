@@ -691,6 +691,12 @@ def get_draft():
     _need_project()
     info = ws().draft_info()
     info['diff'] = ws().diff() if info['pending'] else []
+    if info['pending']:
+        try:
+            plan = ws().live_plan()
+            info['plan'] = {k: plan.get(k) for k in ('mux_changed', 'live', 'changes', 'why')}
+        except Exception as e:  # never let the preview break the page
+            info['plan'] = {'mux_changed': True, 'live': False, 'changes': [], 'why': str(e)}
     return jsonify(info)
 
 
@@ -1023,7 +1029,7 @@ def audit_log():
 
 
 # ===================================================================== settings / network
-SETTING_KEYS = {'validate_with_dabmux': bool, 'supervisor_socket': str, 'supervisorctl': str, 'supervisor_conf': str, 'dabmux_restart': str,
+SETTING_KEYS = {'validate_with_dabmux': bool, 'live_apply': bool, 'dabmux_rc': str, 'supervisor_socket': str, 'supervisorctl': str, 'supervisor_conf': str, 'dabmux_restart': str,
                 'supervisor_reload': str, 'supervisor_restart_cmd': str, 'supervisor_sudo': str,
                 'run_commands': bool, 'levels_source': str, 'dabmux_mgmt': str, 'onair_edi': str,
                 'silence_db': float, 'silence_secs': float, 'check_fs': bool, 'stats_dir': str,
@@ -1064,6 +1070,8 @@ def put_settings():
         raise ApiError('levels_source must be dabmux, stats or both.')
     if c.get('dabmux_restart') and not re.match(r'^(auto|none|supervisor:\S+|systemd:\S+|command:.+)$', c['dabmux_restart']):
         raise ApiError('dabmux restart must be auto, none, supervisor:<program>, systemd:<unit> or command:<cmd>.')
+    if c.get('dabmux_rc') and not re.match(r'^(\d{1,5}|tcp://[A-Za-z0-9.\-\[\]:]+:\d{1,5})$', c['dabmux_rc']):
+        raise ApiError('odr-dabmux remote control must be a telnet port or tcp://host:port.')
     cfgmod.save(c)
     capabilities.invalidate()
     audit('settings.update', '', {k: data[k] for k in data if k in SETTING_KEYS and k != 'tool_paths'})

@@ -567,3 +567,107 @@ def test_dat_inspector_finds_address_mismatch(tmp_path):
     assert inspect(str(f), '0x3E8')['ok']
     f.write_bytes(b'not packets at all' * 50)
     assert not inspect(str(f), '0x1')['ok']
+
+
+# ------------------------------------------------------------------ live changes over the remote control
+class _FakeRC:
+    """Speaks odr-dabmux's telnet remote control: banner, '> ' prompts, 'ok' replies."""
+
+    def __init__(self, fail_on=None):
+        import socket
+        import threading
+        self.cmds, self.fail_on = [], fail_on
+        self.sock = socket.socket()
+        self.sock.bind(('127.0.0.1', 0))
+        self.sock.listen(4)
+        self.port = self.sock.getsockname()[1]
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        while True:
+            try:
+                c, _ = self.sock.accept()
+            except OSError:
+                return
+            with c:
+                c.sendall(b'ODR-DabMux Remote Control CLI\n**********\n> ')
+                f = c.makefile('rb')
+                for line in f:
+                    line = line.decode().strip()
+                    if line == 'quit':
+                        break
+                    self.cmds.append(line)
+                    if line == 'list':
+                        rep = 'srv-1\n\tlabel : x\n\tpty : x\n\tptysd : x\nmux\n\treload_linking : x\n'
+                    elif self.fail_on and self.fail_on in line:
+                        rep = 'Parameter is not exported'
+                    else:
+                        rep = 'ok'
+                    c.sendall(rep.encode() + b'> ')
+
+    def close(self):
+        self.sock.close()
+
+
+def _live_ws(tmp_path, rc_port):
+    from odr_mux.workspace import Workspace
+    root = _project_copy(tmp_path)
+    cfg = {'state_dir': str(tmp_path / 'state'), 'project_root': str(root), 'mux_path': str(root / 'conf.mux'),
+           'supervisor_paths': [str(root / 'supervisor' / 'odr-encoders.conf')], 'run_commands': True,
+           'dabmux_restart': 'none', 'dabmux_rc': str(rc_port)}
+    return Workspace(cfg), root
+
+
+def test_label_pty_and_linking_go_on_air_without_restart(tmp_path):
+    rc = _FakeRC()
+    try:
+        ws, root = _live_ws(tmp_path, rc.port)
+        uid = ws.live().services()[0].key
+
+        def change(p):
+            s = p.service(uid)
+            s.set('label', 'New Name')
+            s.set('shortlabel', 'New')
+            s.set('pty', '4')
+            s.set('pty-sd', 'dynamic')
+            ln = p.sec('linking', create=True).block('set-a')
+            ln.set('lsn', '0x123')
+        ws.edit(change, 'test', 'rename')
+        plan = ws.live_plan()
+        assert plan['live'], plan
+        r = ws.apply('test')
+        assert r['ok'] and r['live'], r
+        assert f'set {uid} label New Name,New' in rc.cmds
+        assert f'set {uid} pty 4' in rc.cmds and f'set {uid} ptysd dynamic' in rc.cmds
+        assert rc.cmds[-1] == 'set mux reload_linking 1'
+        assert 'New Name' in (root / 'conf.mux').read_text()
+    finally:
+        rc.close()
+
+
+def test_structural_changes_still_restart(tmp_path):
+    rc = _FakeRC()
+    try:
+        ws, root = _live_ws(tmp_path, rc.port)
+        sc = ws.live().subchannels()[0].key
+        ws.edit(lambda p: p.subchannel(sc).set('bitrate', '48'), 'test', 'bitrate')
+        plan = ws.live_plan()
+        assert not plan['live'] and 'subchannels' in plan['why']
+        r = ws.apply('test')
+        assert not r['live'] and not rc.cmds
+    finally:
+        rc.close()
+
+
+def test_failed_live_change_falls_back_to_restart(tmp_path):
+    rc = _FakeRC(fail_on='pty')
+    try:
+        ws, root = _live_ws(tmp_path, rc.port)
+        uid = ws.live().services()[0].key
+        ws.edit(lambda p: p.service(uid).set('pty', '7'), 'test', 'pty')
+        r = ws.apply('test')
+        assert not r['live']
+        assert any('restarting odr-dabmux instead' in l for l in r['log'])
+        assert any('restart is disabled' in l for l in r['log'])
+    finally:
+        rc.close()
