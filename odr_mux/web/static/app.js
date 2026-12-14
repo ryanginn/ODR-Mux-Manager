@@ -1044,7 +1044,7 @@ function offAirCard(list) {
       h("span", { class: "small muted" }, "Kept in the config, not broadcast. Put back on air to stage it again.")),
     h("div", { class: "table-wrap" }, h("table", null,
       h("thead", null, h("tr", null, ["Station", "SId", "Codec", "CU", "Since", isEditor() ? "" : null].filter((x) => x !== null).map((x) => h("th", null, x)))),
-      h("tbody", null, list.map((o) => h("tr", null,
+      h("tbody", null, list.map((o) => h("tr", { class: "click", onclick: (e) => { if (!e.target.closest("button")) location.hash = `#/stations/${encodeURIComponent(o.id)}/service`; } },
         h("td", null, h("b", null, o.label || o.id)), h("td", { class: "mono small" }, o.id),
         h("td", null, `${o.type || ""} ${o.bitrate ? o.bitrate + "k" : ""}`), h("td", { class: "mono" }, o.cu), h("td", { class: "small muted" }, o.since || ""),
         isEditor() ? h("td", { class: "nowrap" }, btn("Put on air", { icon: "play", onclick: async () => {
@@ -1227,7 +1227,11 @@ async function stationDetail(root, id, tab) {
   if (tab === "issues") put(body, issueList(s.issues));
 
   const actions = h("div", { class: "row" });
-  if (isEditor() && s.kind !== "data") {
+  if (isEditor() && s.offair) {
+    actions.appendChild(btn("Put on air", { cls: "primary", icon: "play", onclick: async () => {
+      try { await api("POST", `/api/stations/${encodeURIComponent(id)}/onair`); toast("Staged. Apply under Changes to put it back on air.", "ok"); pokeStatus(); route(); } catch (e) { /* toasted */ }
+    } }));
+  } else if (isEditor() && s.kind !== "data") {
     actions.appendChild(btn("Take off air", { cls: "ghost", icon: "pause", onclick: () => {
       const m = modal({ title: `Take ${s.label || id} off air`, body: h("div", { class: "stack" },
         h("p", null, "The station stops being broadcast but its service, component, subchannel, announcements and linking are kept in the config, so it can be put back on air from the Stations page."),
@@ -1245,7 +1249,10 @@ async function stationDetail(root, id, tab) {
   }
   put(root, h("div", { class: "page-head" }, h("div", null, h("h1", null, s.label || id),
     h("p", null, [codecBadge(s.codec), ` ${s.bitrate} kbps · ${s.protection} · ${s.cu} CU · `, s.feed === "local" ? `fed by ${s.audio_program}` : s.feed === "external" ? `external feed on port ${s.port}` : s.feed, s.ptag ? ` · ${s.ptag}` : ""])),
-    h("span", { class: "spacer" }), actions), tabBar, body);
+    h("span", { class: "spacer" }), actions),
+    s.offair ? h("div", { class: "banner amber", style: "margin-bottom:14px" }, icon("pause"), h("div", { class: "grow" }, h("b", null, "Off air"), s.offair_since ? ` since ${s.offair_since}` : "",
+      ". Edits are kept with the station and go on air when you put it back.")) : null,
+    tabBar, body);
 }
 
 function issueList(issues) {
@@ -1961,7 +1968,7 @@ function scheduleEditor(d, ev, preset) {
 function stationLinkCard(id, s, ro) {
   const el = h("div", { class: "stack" }, h("p", { class: "muted" }, "Loading…"));
   (async () => {
-    const L = await api("GET", "/api/linkage");
+    const L = await api("GET", `/api/linkage?station=${encodeURIComponent(id)}`);
     const d = L.stations[id] || { pi: null, fm: [], same: true, dab: [], lsn: null };
     const sidHex = String((s.service || {}).id || "").replace(/^0x/i, "").toUpperCase();
     const pi = inp(d.pi || "", { class: "mono", placeholder: sidHex.length <= 4 ? "0x" + sidHex.padStart(4, "0") + " (the SId)" : "0x…", disabled: ro });

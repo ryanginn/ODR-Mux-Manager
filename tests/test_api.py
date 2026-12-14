@@ -205,3 +205,46 @@ def test_schedule_endpoints(env):
     assert a.post('/api/schedule/nope/start', headers=ah).status_code == 404
     assert a.delete(f'/api/schedule/{eid}', headers=ah).status_code == 200
     assert a.get('/api/schedule').json['events'] == []
+
+
+def test_off_air_station_can_be_edited(env):
+    app, cfg, root = env
+    c = app.test_client()
+    c.post('/api/setup', json={'token': 'tok123', 'username': 'admin', 'password': 'a-long-password-1'}, headers=H)
+    a, ah = login(app, 'admin', 'a-long-password-1')
+    st = a.get('/api/stations').json['stations'][0]
+    sid = st['id']
+    assert a.post(f'/api/stations/{sid}/offair', headers=ah).status_code == 200
+    off = a.get('/api/stations').json['offair']
+    since = off[0]['since']
+    r = a.get(f'/api/stations/{sid}')
+    assert r.status_code == 200 and r.json['offair'] is True and r.json['offair_since'] == since
+    # label and bitrate change while it is off air: it stays off air, same since, edit kept
+    r = a.put(f'/api/stations/{sid}', json={'service': {'label': 'Night Time'}, 'subchannel': {'bitrate': 48}}, headers=ah)
+    assert r.status_code == 200, r.json
+    assert r.json['offair'] is True and r.json['label'] == 'Night Time' and r.json['bitrate'] == 48
+    lst = a.get('/api/stations').json
+    assert sid not in [s['id'] for s in lst['stations']]
+    assert lst['offair'] == [{**off[0], 'label': 'Night Time', 'bitrate': 48, 'cu': lst['offair'][0]['cu']}]
+    # linking, too
+    r = a.put(f'/api/stations/{sid}/linkage', json={'fm': '99.1'}, headers=ah)
+    assert r.status_code == 200, r.json
+    assert r.json['stations'][sid]['fm'] == ['99.1']
+    assert a.get('/api/linkage').json['stations'].get(sid) is None       # not on air
+    assert a.get(f'/api/linkage?station={sid}').json['stations'][sid]['fm'] == ['99.1']
+    # a new SId moves the off-air entry along
+    other = lst['stations'][0]['id']
+    r = a.put(f'/api/stations/{sid}', json={'service': {'id': '0x' + other}}, headers=ah)
+    assert r.status_code == 400 and 'already uses' in r.json['error']   # would clash once back on air
+    r = a.put(f'/api/stations/{sid}', json={'service': {'id': '0x2EEE'}}, headers=ah)
+    assert r.status_code == 200, r.json
+    nid = r.json['id']
+    assert r.json['offair'] and [o['id'] for o in a.get('/api/stations').json['offair']] == [nid]
+    # back on air with the edits (the fixture is over-full, so straight on the draft)
+    from odr_mux import ops
+    p = app.config['WS'].draft()
+    ops.put_on_air(p, nid, check=False)
+    s2 = p.station(nid)
+    assert s2['label'] == 'Night Time' and s2['bitrate'] == 48 and p.service(s2['service_uid']).get('id') == '0x2EEE'
+    assert ops.POS not in p.mux.dumps()
+    assert 'odr-mux-manager' not in (root / 'conf.mux').read_text()       # nothing applied yet

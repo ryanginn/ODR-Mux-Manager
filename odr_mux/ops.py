@@ -640,7 +640,7 @@ POS = 'odr-mux-manager-position'     # where a node was before it went off air
 NEXT = 'odr-mux-manager-before'       # ... and the node that followed it
 
 
-def take_off_air(p: Project, key: str, since: str = '') -> dict:
+def take_off_air(p: Project, key: str, since: str = '', pin_ids: bool = True) -> dict:
     """Remove a station from the multiplex but keep everything to put it back exactly.
 
     The service, its components, its subchannel, announcement clusters that use the subchannel and
@@ -653,10 +653,11 @@ def take_off_air(p: Project, key: str, since: str = '') -> dict:
         raise OpError('This station is already off air.')
     # subchannels without an id are numbered by odr-dabmux from their position: write the current
     # numbers down, so the other stations keep theirs when this one leaves
-    eff = p.effective_subch_ids()
-    for sc in p.subchannels():
-        if sc.get('id') is None and eff.get(sc.key) is not None:
-            sc.set('id', str(eff[sc.key]))
+    if pin_ids:
+        eff = p.effective_subch_ids()
+        for sc in p.subchannels():
+            if sc.get('id') is None and eff.get(sc.key) is not None:
+                sc.set('id', str(eff[sc.key]))
     blk = sec.block(st['id'])
     if since:
         blk.set('since', since, quoted=True)
@@ -697,13 +698,52 @@ def take_off_air(p: Project, key: str, since: str = '') -> dict:
     return {'id': st['id'], 'label': st['label']}
 
 
-def put_on_air(p: Project, key: str) -> dict:
+def offair_holder(p: Project, where: str, uid: str) -> Optional[str]:
+    """The off-air station that keeps node `uid` of section `where` (e.g. a component)."""
+    sec = p.sec(OFFAIR)
+    for blk in (sec.children if sec is not None and sec.children else []):
+        part = blk.child(where)
+        if part is not None and part.child(uid) is not None:
+            return blk.key
+    return None
+
+
+def is_off_air(p: Project, key: str) -> bool:
+    sec = p.sec(OFFAIR)
+    return sec is not None and sec.child(key) is not None
+
+
+def edit_off_air(p: Project, key: str, fn):
+    """Run `fn(p)` on an off-air station as if it were on air, then put it back off air.
+
+    The station keeps its "since" and its place in the file; no room or id checks apply, since it
+    does not take part in the multiplex until it is put back on.
+    """
+    blk = p.sec(OFFAIR).child(key)
+    since = blk.get('since') or ''
+    subs = blk.child('subchannels')
+    sc_uids = [sc.key for sc in (subs.children if subs is not None and subs.children else [])]
+    if p.station(key) is not None:
+        raise OpError(f'An on-air station also uses {key}; change that one first.')
+    put_on_air(p, key, check=False)
+    try:
+        return fn(p)
+    finally:
+        # found again by its subchannel: the edit may have changed the SId
+        st = next((s for s in p.stations() if s['subchannel_uid'] in sc_uids), None)
+        if st is not None:
+            if sum(1 for s in p.stations() if s['id'] == st['id']) > 1:
+                raise OpError(f'Another station already uses SId {st["id"]}.')
+            take_off_air(p, st['subchannel_uid'], since, pin_ids=False)
+
+
+def put_on_air(p: Project, key: str, check: bool = True) -> dict:
     sec = p.sec(OFFAIR)
     blk = sec.child(key) if sec is not None else None
     if blk is None:
         raise OpError('This station is not off air.')
     subs = blk.child('subchannels')
-    for sc in (subs.children if subs is not None and subs.children else []):
+    for sc in (subs.children if subs is not None and subs.children and check else []):
         if p.subchannel(sc.key) is not None:
             raise OpError(f'Subchannel {sc.key} exists again; rename it before putting this station back.')
         sid = parse_int(sc.get('id'))
@@ -713,7 +753,7 @@ def put_on_air(p: Project, key: str) -> dict:
         if p.cu_used() + need > cumod.TOTAL_CU:
             raise OpError(f'Not enough room: the station needs {need} CU, {cumod.TOTAL_CU - p.cu_used()} are free.')
     svcs = blk.child('services')
-    for s in (svcs.children if svcs is not None and svcs.children else []):
+    for s in (svcs.children if svcs is not None and svcs.children and check else []):
         sid = parse_int(s.get('id'))
         if p.service(s.key) is not None or any(parse_int(o.get('id')) == sid for o in p.services()):
             raise OpError(f'Another service now uses {s.key} / SId {s.get("id")}.')

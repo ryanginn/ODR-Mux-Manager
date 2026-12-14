@@ -67,6 +67,28 @@ def _edit(fn, summary):
     return res
 
 
+def _station_edit(sid, fn, summary, component=None):
+    """_edit for one station's pages: an off-air station is edited where it is kept.
+    With `component`, the station is the one holding that component."""
+    def wrap(p):
+        key = sid
+        if component and p.component(component) is None:
+            key = ops.offair_holder(p, 'components', component)
+        if key and p.station(key) is None and ops.is_off_air(p, key):
+            return ops.edit_off_air(p, key, fn)
+        return fn(p)
+    return _edit(wrap, summary)
+
+
+def _draft_for(sid):
+    """(draft, off_air): the draft with an off-air station `sid` shown as on air, for reading it."""
+    p = ws().draft()
+    if p.station(sid) is None and ops.is_off_air(p, sid):
+        ops.put_on_air(p, sid, check=False)
+        return p, True
+    return p, False
+
+
 # ===================================================================== auth
 def _set_cookie(resp, token, hours):
     resp.set_cookie(COOKIE, token, max_age=int(hours * 3600), httponly=True, samesite='Strict',
@@ -393,7 +415,7 @@ def station_onair(sid):
 @require('viewer')
 def get_station(sid):
     _need_project()
-    p = ws().draft()
+    p, off = _draft_for(sid)
     s = p.station(sid)
     if not s:
         raise ApiError('Station not found.', 404)
@@ -405,7 +427,10 @@ def get_station(sid):
               or i['ref'].get('subchannel') == s['subchannel_uid']
               or i['ref'].get('program') in (s['audio_program'], s['pad_program'])]
     pub = _station_public(s, current_user(), reveal)
-    pub['issues'] = issues
+    pub['issues'] = [] if off else issues
+    pub['offair'] = off
+    if off:
+        pub['offair_since'] = next((o['since'] for o in ops.offair_stations(ws().draft()) if o['id'] == sid), None)
     pub['services'] = [{'uid': x.key, 'label': x.get('label'), 'id': x.get('id')} for x in p.services()]
     return jsonify(pub)
 
@@ -424,7 +449,7 @@ def put_station(sid):
         except linkage.LinkError as e:
             raise ApiError(f'Linking: {e}')
         return res
-    _edit(fn, f'edit station {sid}')
+    _station_edit(sid, fn, f'edit station {sid}')
     if new != sid and dyn():
         dyn().rename(sid, new)
     return get_station(new)
@@ -440,9 +465,11 @@ def _other_mux_labels() -> dict:
 
 @bp.get('/api/linkage')
 @require('viewer')
-def get_linkage():
+def get_linkage(station=None):
     _need_project()
-    r = linkage.read(ws().draft())
+    # ?station=<SId>: also show that station's linking when it is off air
+    station = station or request.args.get('station')
+    r = linkage.read(_draft_for(station)[0] if station else ws().draft())
     labels = _other_mux_labels()
     for m in r['muxes']:
         m['label'] = labels.get(m['eid'], '')
@@ -505,8 +532,8 @@ def put_station_linkage(sid):
         except linkage.LinkError as e:
             raise ApiError(str(e))
         return []
-    _edit(fn, f'station {sid}: linking')
-    return get_linkage()
+    _station_edit(sid, fn, f'station {sid}: linking')
+    return get_linkage(sid)
 
 
 # ---------------------------------------------------------------- dynamic PTY
@@ -531,7 +558,7 @@ def put_dynpty(sid):
     from ..dynpty import DynPtyError, validate
     if not dyn():
         raise ApiError('Dynamic PTY is not available.')
-    if ws().live().station(sid) is None and ws().draft().station(sid) is None:
+    if ws().live().station(sid) is None and _draft_for(sid)[0].station(sid) is None:
         raise ApiError('Station not found.', 404)
     try:
         conf = validate(json_body())
@@ -681,7 +708,7 @@ def add_station():
 def set_feed(sid):
     data = json_body()
     feed = data.get('feed')
-    _edit(lambda p: ops.set_feed(p, sid, feed, data.get('opts') or {}), f'station {sid}: feed → {feed}')
+    _station_edit(sid, lambda p: ops.set_feed(p, sid, feed, data.get('opts') or {}), f'station {sid}: feed → {feed}')
     return jsonify(ok=True)
 
 
@@ -741,7 +768,7 @@ def add_component(sid):
         prim = p.component(s['component_uid']) if s['component_uid'] else None
         comps.append(c, comps.children.index(prim) + 1 if prim is not None else None)
         return []
-    _edit(fn, f'add secondary component to {sid}')
+    _station_edit(sid, fn, f'add secondary component to {sid}')
     return jsonify(ok=True)
 
 
@@ -758,7 +785,7 @@ def put_component(uid):
         if 'user_apps' in data:
             ops.set_user_apps(c, data['user_apps'])
         return []
-    _edit(fn, f'edit component {uid}')
+    _station_edit(None, fn, f'edit component {uid}', component=uid)
     return jsonify(ok=True)
 
 
@@ -771,7 +798,7 @@ def delete_component(uid):
             raise ops.OpError('Component not found.')
         comps.remove(uid)
         return []
-    _edit(fn, f'remove component {uid}')
+    _station_edit(None, fn, f'remove component {uid}', component=uid)
     return jsonify(ok=True)
 
 
@@ -915,7 +942,7 @@ def delete_station(sid):
         fs = []
         renumber._remove_station(p, s, fs, time.strftime('%Y%m%d-%H%M%S'))
         return fs
-    _edit(fn, f'remove {sid}')
+    _station_edit(sid, fn, f'remove {sid}')
     return jsonify(ok=True)
 
 
