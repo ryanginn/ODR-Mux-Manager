@@ -262,9 +262,17 @@ def input_of(a: Args):
 
 
 def set_input(a: Args, kind: str, value: str):
-    """Switch input backend. kind: gstreamer|vlc|alsa|jack|file. Backend options of the
-    old kind (vlc-cache etc.) are dropped when they don't apply."""
+    """Switch input backend. kind: gstreamer|vlc|alsa|jack|file|tone. Backend options of the
+    old kind (vlc-cache etc.) are dropped when they don't apply. A tone is a file input reading
+    raw PCM from the FIFO `value`, which the manager feeds."""
+    if kind == 'tone':
+        set_input(a, 'file', value)
+        a.set('format', 'raw')
+        a.set('fifo-silence', True)
+        return
     opt = {'gstreamer': 'gst-uri', 'vlc': 'vlc-uri', 'alsa': 'device', 'jack': 'jack', 'file': 'input'}[kind]
+    from .tone import parse as _tone
+    was_tone = input_of(a)[0] == 'file' and _tone(input_of(a)[2]) is not None
     old_idx = None
     for i, o in enumerate(a.opts):
         if o.known and o.name in INPUT_KINDS:
@@ -274,7 +282,7 @@ def set_input(a: Args, kind: str, value: str):
     if kind != 'vlc':
         for f in ('vlc-cache', 'vlc-opt', 'vlc-gain'):
             a.set(f, None)
-    if kind != 'file':
+    if kind != 'file' or was_tone:
         for f in ('format', 'fifo-silence'):
             a.set(f, None)
     new = Opt(opt, value, True, 'long=')

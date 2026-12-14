@@ -51,7 +51,8 @@ class Workspace:
         return bool(self.cfg.get('project_root') and self.cfg.get('mux_path'))
 
     def settings(self) -> dict:
-        return {'encoder_user': self.cfg.get('encoder_user'), 'stats_dir': self.cfg.get('stats_dir', '/var/tmp')}
+        return {'encoder_user': self.cfg.get('encoder_user'), 'stats_dir': self.cfg.get('stats_dir', '/var/tmp'),
+                'tone_dir': self.cfg.get('tone_dir')}
 
     def live(self) -> Project:
         if not self.configured:
@@ -297,6 +298,9 @@ class Workspace:
                 undo(manifest['undo'])
                 (bdir / 'manifest.json').write_text(json.dumps(manifest, indent=1))
                 return {'ok': False, 'message': f'Folder changes failed and were undone: {e}', 'log': log}
+            # test-tone FIFOs exist before any encoder is started to read them
+            from .tone import ensure_fifos
+            log += ensure_fifos(draft)
             # 3. write files
             self.step('Writing the config files')
             written = []

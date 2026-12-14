@@ -87,6 +87,8 @@ def detect(cfg: Optional[dict] = None, max_age=300) -> dict:
     for k in ('gstreamer', 'vlc', 'alsa', 'jack', 'file'):
         if a.get(k):
             inputs.append(k)
+    if 'file' in inputs:
+        inputs.append('tone')        # the built-in test tone is a file input
     data['inputs'] = inputs
     _cache.update(ts=time.time(), data=data)
     return data

@@ -248,3 +248,47 @@ def test_off_air_station_can_be_edited(env):
     assert s2['label'] == 'Night Time' and s2['bitrate'] == 48 and p.service(s2['service_uid']).get('id') == '0x2EEE'
     assert ops.POS not in p.mux.dumps()
     assert 'odr-mux-manager' not in (root / 'conf.mux').read_text()       # nothing applied yet
+
+
+def test_dls_text_and_slides_from_the_page(env, tmp_path):
+    import base64
+    app, cfg, root = env
+    c = app.test_client()
+    c.post('/api/setup', json={'token': 'tok123', 'username': 'admin', 'password': 'a-long-password-1'}, headers=H)
+    a, ah = login(app, 'admin', 'a-long-password-1')
+    st = next(s for s in a.get('/api/stations').json['stations'] if s['pad_program'])
+    sid = st['id']
+    pad = tmp_path / 'pad'
+    r = a.put(f'/api/stations/{sid}', json={'pad': {'slide_dir': str(pad / 'slide'), 'dls_files': [str(pad / 'INFO.dls')]}}, headers=ah)
+    assert r.status_code == 200, r.json
+    r = a.get(f'/api/stations/{sid}/pad-content').json
+    assert r['dls_file'] == str(pad / 'INFO.dls') and r['dls'] is None and r['slides'] is None
+    r = a.put(f'/api/stations/{sid}/pad-content/dls', json={'text': '  Test   transmission\n'}, headers=ah)
+    assert r.status_code == 200 and r.json['dls']['text'] == 'Test transmission'
+    assert (pad / 'INFO.dls').read_text() == 'Test transmission\n'
+    assert a.put(f'/api/stations/{sid}/pad-content/dls', json={'text': 'x' * 129}, headers=ah).status_code == 400
+    png = b'\x89PNG\r\n\x1a\n' + b'\0' * 64
+    up = lambda name, data: a.post(f'/api/stations/{sid}/pad-content/slides', json={'name': name, 'data': base64.b64encode(data).decode()}, headers=ah)
+    r = up('test card.png', png)
+    assert r.status_code == 200, r.json
+    assert [x['name'] for x in r.json['slides']] == ['test card.png'] and (pad / 'slide' / 'test card.png').read_bytes() == png
+    assert not [p for p in (pad / 'slide').iterdir() if p.name.startswith('.')]          # no temp file left
+    assert up('../evil.png', png).status_code == 200                                 # stored by its base name
+    assert not (pad / 'evil.png').exists() and (pad / 'slide' / 'evil.png').exists()
+    assert up('x.png', b'GIF89a').status_code == 400
+    assert up('x.sh', png).status_code == 400
+    assert up('.hidden.png', png).status_code == 400
+    assert a.get(f'/api/stations/{sid}/pad-content/slides/test%20card.png').data == png
+    r = a.delete(f'/api/stations/{sid}/pad-content/slides/test%20card.png', headers=ah)
+    assert r.status_code == 200 and not (pad / 'slide' / 'test card.png').exists()
+    # viewers look; station users write for their own station only
+    a.post('/api/users', json={'username': 'viewer', 'password': 'read-only-pass-123', 'role': 'viewer', 'must_change_pw': False}, headers=ah)
+    r = a.post('/api/users', json={'username': 'stn', 'password': 'station-pass-123', 'role': 'station', 'stations': [sid], 'must_change_pw': False}, headers=ah)
+    assert r.status_code == 200, r.json
+    v, vh = login(app, 'viewer', 'read-only-pass-123')
+    assert v.get(f'/api/stations/{sid}/pad-content').status_code == 200
+    assert v.put(f'/api/stations/{sid}/pad-content/dls', json={'text': 'no'}, headers=vh).status_code == 403
+    t, th = login(app, 'stn', 'station-pass-123')
+    assert t.put(f'/api/stations/{sid}/pad-content/dls', json={'text': 'Ours'}, headers=th).status_code == 200
+    other = next(s['id'] for s in a.get('/api/stations').json['stations'] if s['id'] != sid)
+    assert t.put(f'/api/stations/{other}/pad-content/dls', json={'text': 'no'}, headers=th).status_code == 403

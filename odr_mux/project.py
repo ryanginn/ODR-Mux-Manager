@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from . import cu as cumod
+from .tone import parse as tone_parse
 from .encoders import (Args, audio_outputs, codec_of, effective_codec, input_of, parse_tcp, is_local, tool_of)
 from .infofile import InfoDoc, Node, parse_int, parse_bool, split_uri
 from .supervisor_conf import Section, SupervisorFile
@@ -372,8 +373,9 @@ class Project:
 
     def encoder_summary(self, a: Args, p: Optional[Args]) -> dict:
         kind, opt, uri = input_of(a)
+        tone = tone_parse(uri) if kind == 'file' else None
         d = {
-            'input_kind': kind, 'input_opt': opt, 'input': uri,
+            'input_kind': 'tone' if tone else kind, 'input_opt': opt, 'input': uri, 'tone': tone,
             'codec': effective_codec(a),
             'codec_auto': codec_of(a) == 'auto',
             'bitrate': parse_int(a.get('bitrate')),

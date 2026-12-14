@@ -1054,8 +1054,31 @@ function offAirCard(list) {
 
 function inputOptions() {
   const avail = (S.caps && S.caps.inputs) || ["gstreamer", "vlc", "alsa", "jack", "file"];
-  const all = [["gstreamer", "GStreamer (URL)"], ["vlc", "VLC (URL)"], ["alsa", "ALSA device"], ["jack", "JACK"], ["file", "File / FIFO"]];
-  return all.map(([k, l]) => [k, l + (S.caps && S.caps.audioenc && !avail.includes(k) ? " - not in this odr-audioenc" : "")]);
+  const all = [["gstreamer", "GStreamer (URL)"], ["vlc", "VLC (URL)"], ["alsa", "ALSA device"], ["jack", "JACK"], ["file", "File / FIFO"], ["tone", "Test tone (built in)"]];
+  return all.map(([k, l]) => [k, l + (S.caps && S.caps.audioenc && !avail.includes(k) && k !== "tone" ? " - not in this odr-audioenc" : "")]);
+}
+
+// the built-in test tone: the manager plays it into the encoder, for testing before launch
+function toneFields(t, ro) {
+  t = t || {};
+  const mode = sel(t.mode || "sine", [["sine", "Sine"], ["ebu", "EBU stereo ident (left breaks every 3 s)"], ["lr", "Left / right / both (1 s each)"]], { disabled: ro });
+  const freq = inp(t.freq || 1000, { type: "number", min: 20, max: 20000, disabled: ro });
+  const level = inp(t.level ?? -18, { type: "number", min: -60, max: 0, disabled: ro });
+  const el = h("div", { class: "stack" }, h("div", { class: "grid-3" }, field("Tone", mode), field("Frequency (Hz)", freq), field("Level (dBFS)", level, { hint: "-18 is EBU alignment level." })),
+    h("p", { class: "small muted" }, "The manager plays the tone into the encoder, so it sounds while the manager runs (silence otherwise). Set DLS and slides under DLS & slides."));
+  return { el, value: () => ({ mode: mode.value, freq: parseInt(freq.value), level: parseInt(level.value) }) };
+}
+
+// an input picker: the kind, then a source field, or the tone settings for the test tone
+function sourcePicker(placeholder) {
+  const kind = sel((S.caps && S.caps.inputs && S.caps.inputs[0]) || "gstreamer", inputOptions());
+  const url = inp("", { placeholder });
+  const tone = toneFields({}, false);
+  const srcField = field("Source", url);
+  const el = h("div", { class: "stack" }, h("div", { class: "grid-2" }, field("Input", kind), srcField), tone.el);
+  const sync = () => { srcField.classList.toggle("hidden", kind.value === "tone"); tone.el.classList.toggle("hidden", kind.value !== "tone"); };
+  kind.addEventListener("change", sync); sync();
+  return { el, value: () => kind.value === "tone" ? { input_kind: "tone", tone: tone.value() } : { input_kind: kind.value, input: url.value } };
 }
 
 function codecOptions() { return [["hev2", "DAB+ HE-AAC v2"], ["he", "DAB+ HE-AAC"], ["aaclc", "DAB+ AAC-LC"], ["auto", "DAB+ (encoder picks by bitrate)"], ["mp2", "DAB (MP2)"]]; }
@@ -1104,13 +1127,12 @@ async function stationNew(root) {
   const bitrate = inp("64", { type: "number", min: 8, max: 384, step: 8 });
   const prot = protectionPicker("dabplus", () => bitrate.value, "EEP_A", 3);
   const feed = sel("local", [["local", "Local encoder (create odr-audioenc + odr-padenc)"], ["external", "External feed (someone else sends EDI/ZMQ)"]]);
-  const ikind = sel((S.caps && S.caps.inputs && S.caps.inputs[0]) || "gstreamer", inputOptions());
-  const iurl = inp("", { placeholder: "https://stream.example/live.mp3" });
+  const src = sourcePicker("https://stream.example/live.mp3");
   const psy = sel(1, [[0, "0"], [1, "1 (default)"], [2, "2"], [3, "3"]]);
   const extProto = sel("edi", [["edi", "EDI (tcp)"], ["zmq", "ZMQ"]]);
   const extPort = inp("", { type: "number", placeholder: "auto" });
   const psyField = field("MP2 psychoacoustic model (--dabpsy)", psy, { hint: "0-3; 1 is the encoder default." });
-  const localBox = h("div", { class: "stack" }, h("div", { class: "grid-2" }, field("Input", ikind), field("Source", iurl)), psyField);
+  const localBox = h("div", { class: "stack" }, src.el, psyField);
   const extBox = h("div", { class: "grid-2" }, field("Protocol", extProto), field("Listen port", extPort, { hint: "The remote encoder sends to this port on this server." }));
   const sync = () => {
     localBox.classList.toggle("hidden", feed.value !== "local"); extBox.classList.toggle("hidden", feed.value !== "external");
@@ -1124,7 +1146,7 @@ async function stationNew(root) {
   const save = async () => {
     const body = { label: label.value, shortlabel: short.value, sid: sid.value, ecc: ecc.value || undefined, pty: parseInt(pty.value), language: lang.value || undefined,
       codec: codec.value, bitrate: parseInt(bitrate.value), protection: parseInt(prot.lvl.value), profile: prot.prof.value === "UEP" ? undefined : prot.prof.value, feed: feed.value };
-    if (feed.value === "local") body.encoder = { input_kind: ikind.value, input: iurl.value, dabpsy: codec.value === "mp2" ? parseInt(psy.value) : undefined };
+    if (feed.value === "local") body.encoder = { ...src.value(), dabpsy: codec.value === "mp2" ? parseInt(psy.value) : undefined };
     else body.external = { proto: extProto.value, port: extPort.value ? parseInt(extPort.value) : undefined };
     try { const r = await api("POST", "/api/stations", body); toast("Station staged. Apply to put it on air.", "ok"); pokeStatus(); location.hash = `#/stations/${encodeURIComponent(r.station)}`; } catch (e) { /* toasted */ }
   };
@@ -1265,24 +1287,24 @@ function issueList(issues) {
 function encoderTab(body, s, save, ro) {
   const enc = s.encoder;
   if (s.feed !== "local") {
-    const ikind = sel((S.caps && S.caps.inputs && S.caps.inputs[0]) || "gstreamer", inputOptions());
-    const iurl = inp("", { placeholder: "https://stream.example/live" });
+    const src = sourcePicker("https://stream.example/live");
     put(body, h("div", { class: "card card-pad stack" },
       h("div", { class: "banner blue" }, icon("globe"), h("div", { class: "grow" }, h("b", null, "Fed externally. "),
         `odr-dabmux listens on ${s.inputproto || "?"} ${s.inputuri || ""}; another machine sends the audio here. No local encoders are created for it.`)),
       s.parked ? h("p", { class: "small" }, "This station had local encoders before. Switching back restores them exactly as they were.") : null,
       !ro ? h("div", { class: "stack" }, h("h3", null, "Switch to a local encoder"),
-        s.parked ? null : h("div", { class: "grid-2" }, field("Input", ikind), field("Source", iurl)),
+        s.parked ? null : src.el,
         h("div", { class: "row" }, h("span", { class: "spacer" }), btn(s.parked ? "Restore local encoders" : "Create local encoders", { cls: "primary", icon: "shuffle", onclick: async () => {
           try {
-            await api("POST", `/api/stations/${encodeURIComponent(s.id)}/feed`, { feed: "local", opts: s.parked ? {} : { encoder: { input_kind: ikind.value, input: iurl.value } } });
+            await api("POST", `/api/stations/${encodeURIComponent(s.id)}/feed`, { feed: "local", opts: s.parked ? {} : { encoder: src.value() } });
             toast("Staged. Apply to start the encoders.", "ok"); pokeStatus(); route();
           } catch (e) { /* toasted */ }
         } }))) : null));
     return;
   }
   const kind = sel(enc.input_kind || "gstreamer", inputOptions(), { disabled: ro });
-  const input = inp(enc.input, { class: "mono", disabled: ro });
+  const input = inp(enc.input_kind === "tone" ? "" : enc.input, { class: "mono", disabled: ro });
+  const tone = toneFields(enc.tone, ro);
   const codec = sel(enc.codec_auto ? "auto" : enc.codec, codecOptions(), { disabled: ro });
   const rate = sel(enc.rate || 48000, [[48000, "48 kHz"], [32000, "32 kHz (DAB+)"], [24000, "24 kHz (MP2 LSF)"]], { disabled: ro });
   const channels = sel(enc.channels || 2, [[2, "Stereo"], [1, "Mono"]], { disabled: ro });
@@ -1312,12 +1334,15 @@ function encoderTab(body, s, save, ro) {
   const mp2Box = h("div", { class: "grid-2" }, field("MP2 psychoacoustic model (--dabpsy)", dabpsy, { hint: "0-3. Higher models analyse more; 1 is the encoder default." }), field("MP2 channel mode (--dabmode)", dabmode));
   const aacBox = h("div", { class: "stack" }, ab.el, field("Bandwidth (-B)", bw, { hint: "Optional AAC low-pass in Hz." }));
   const vlcBox = field("VLC network cache (ms)", cache);
-  const sync = () => { mp2Box.classList.toggle("hidden", codec.value !== "mp2"); aacBox.classList.toggle("hidden", codec.value === "mp2"); vlcBox.classList.toggle("hidden", kind.value !== "vlc"); };
+  const sync = () => { mp2Box.classList.toggle("hidden", codec.value !== "mp2"); aacBox.classList.toggle("hidden", codec.value === "mp2"); vlcBox.classList.toggle("hidden", kind.value !== "vlc");
+    srcField.classList.toggle("hidden", kind.value === "tone"); tone.el.classList.toggle("hidden", kind.value !== "tone"); };
+  const revealBtn = isAdmin() && enc.input_has_secret ? btn(S.revealSecrets ? "Hide key" : "Show key", { cls: "sm ghost", icon: "eye", onclick: () => { S.revealSecrets = !S.revealSecrets; route(); } }) : null;
+  const srcField = field("Source", h("div", { class: "row" }, input, revealBtn), { hint: enc.input_has_secret ? "Contains a key/token: shown masked (•••). Leave it as is to keep the key." : "" });
   [codec, kind].forEach((x) => x.addEventListener("change", sync));
   sync();
-  const revealBtn = isAdmin() && enc.input_has_secret ? btn(S.revealSecrets ? "Hide key" : "Show key", { cls: "sm ghost", icon: "eye", onclick: () => { S.revealSecrets = !S.revealSecrets; route(); } }) : null;
   put(body, h("div", { class: "card card-pad stack" },
-    h("div", { class: "row" }, h("span", { class: "chip green" }, "Local encoder"), h("span", { class: "mono small muted" }, `${s.audio_program}${s.pad_program ? " + " + s.pad_program : ""}`), h("span", { class: "spacer" }),
+    h("div", { class: "row" }, h("span", { class: "chip green" }, "Local encoder"), h("span", { class: "mono small muted" }, `${s.audio_program}${s.pad_program ? " + " + s.pad_program : ""}`),
+      enc.tone ? h("span", { class: "chip " + (enc.tone_state === "playing" ? "green" : "amber") }, "Test tone" + (enc.tone_state ? ": " + enc.tone_state : "")) : null, h("span", { class: "spacer" }),
       ro ? null : btn("Switch to external feed", { cls: "ghost", icon: "shuffle", onclick: async () => {
         const ok = await confirmDialog(`The encoder programs for ${s.label} will be removed from supervisor on Apply (they're kept, so switching back restores them). odr-dabmux keeps listening on port ${s.port}: point the remote encoder there.`, { okText: "Switch to external" });
         if (!ok) return;
@@ -1325,8 +1350,8 @@ function encoderTab(body, s, save, ro) {
       } })),
     h("h3", null, "Source"),
     h("div", { class: "grid-2" }, field("Input", kind, { hint: S.caps && S.caps.audioenc ? `This odr-audioenc supports: ${S.caps.inputs.join(", ")}` : "" }),
-      field("Source", h("div", { class: "row" }, input, revealBtn), { hint: enc.input_has_secret ? "Contains a key/token: shown masked (•••). Leave it as is to keep the key." : "" })),
-    vlcBox,
+      srcField),
+    tone.el, vlcBox,
     h("h3", null, "Codec"),
     h("div", { class: "grid-3" }, field("Codec", codec, { hint: enc.codec_auto ? `odr-audioenc picks ${CODEC_LONG[enc.codec]} at this bitrate.` : "" }), field("Sample rate", rate), field("Channels", channels)),
     mp2Box, aacBox,
@@ -1336,7 +1361,7 @@ function encoderTab(body, s, save, ro) {
     h("div", { class: "grid-2" }, field("Write ICY text to", icy, { hint: "Lets the stream's now-playing feed DLS." }), h("div", { class: "field" }, h("label", null, " "), icydl.el)),
     h("h3", null, "Also send to"), h("p", { class: "small muted" }, `The local output to odr-dabmux (port ${s.port}) is managed for you.`), remoteRows,
     footer2(ro, () => save({ encoder: {
-      input_kind: kind.value, input: input.value, codec: codec.value, rate: parseInt(rate.value), channels: parseInt(channels.value),
+      input_kind: kind.value, ...(kind.value === "tone" ? { tone: tone.value() } : { input: input.value }), codec: codec.value, rate: parseInt(rate.value), channels: parseInt(channels.value),
       dabmode: codec.value === "mp2" ? dabmode.value : "", dabpsy: codec.value === "mp2" ? dabpsy.value : "",
       pad: pad.value, silence: silence.value, drift_comp: drift.box.checked, afterburner: ab.box.checked, audio_gain: gain.value, bandwidth: codec.value === "mp2" ? "" : bw.value,
       icy_text: icy.value, icy_dlplus: icydl.box.checked, vlc_cache: kind.value === "vlc" ? cache.value : "", remote_outputs: remoteList.filter((o) => o.uri && o.uri !== "tcp://") } }))));
@@ -1352,7 +1377,7 @@ function padTab(body, s, save, ro) {
   const raw = toggle("Send slides as they are (--raw-slides, no recompression)", e.raw_slides, { disabled: ro });
   const erase = toggle("Delete slides after sending them once (--erase)", e.erase, { disabled: ro });
   const charset = sel(e.charset ?? "", [["", "UTF-8 / default"], ["0", "Complete EBU Latin (0)"], ["15", "UTF-8 (15)"]], { disabled: ro });
-  put(body, h("div", { class: "card card-pad stack" },
+  put(body, padContentCard(s, ro), h("div", { class: "card card-pad stack mt" }, h("h3", null, "Where odr-padenc reads them"),
     h("div", { class: "grid-2" }, field("Slide folder (--dir)", dir), field("Seconds per slide (--sleep)", sleep)),
     field("DLS text file(s) (--dls)", dls, { hint: "One per line. Several files rotate." }),
     h("div", { class: "grid-3" }, field("DL Plus label (--label)", label), field("Label insertion (--label-ins)", labelIns, { hint: "ms" }), field("Charset", charset)),
@@ -1360,6 +1385,47 @@ function padTab(body, s, save, ro) {
     h("p", { class: "small muted" }, "Anything that writes DLS text or slides for this station (now-playing scripts, slide updaters) writes into these paths. If the station is renumbered, they move with it and the impact report tells you."),
     footer2(ro, () => save({ pad: { slide_dir: dir.value, sleep: sleep.value, dls_files: dls.value.split("\n").map((x) => x.trim()).filter(Boolean), label: label.value, label_ins: labelIns.value,
       raw_slides: raw.box.checked, erase: erase.box.checked, charset: charset.value } }))));
+}
+
+// what the station sends now: the DLS text and the slides, written straight into its files
+function padContentCard(s, ro) {
+  const el = h("div", { class: "card card-pad stack" }, h("p", { class: "muted" }, "Loading…"));
+  const base = `/api/stations/${encodeURIComponent(s.id)}/pad-content`;
+  const draw = (c) => {
+    const text = inp(c.dls ? c.dls.text : "", { class: "grow", maxlength: 128, disabled: ro || !c.dls_file, placeholder: c.dls_file ? "Now on air: …" : "No DLS file set below" });
+    const count = h("span", { class: "small muted" });
+    const upd = () => { count.textContent = `${text.value.length}/128`; };
+    text.addEventListener("input", upd); upd();
+    const saveDls = async () => { try { draw(await api("PUT", `${base}/dls`, { text: text.value })); toast("DLS text written. odr-padenc sends it on its next round.", "ok"); } catch (e) { /* toasted */ } };
+    text.addEventListener("keydown", (ev) => { if (ev.key === "Enter") saveDls(); });
+    const file = h("input", { type: "file", accept: "image/jpeg,image/png", multiple: true, class: "hidden" });
+    file.addEventListener("change", async () => {
+      let last = null;
+      for (const f of file.files) {
+        const data = await new Promise((ok, bad) => { const r = new FileReader(); r.onload = () => ok(String(r.result).split(",")[1]); r.onerror = bad; r.readAsDataURL(f); });
+        try { last = await api("POST", `${base}/slides`, { name: f.name, data }); } catch (e) { /* toasted */ }
+      }
+      if (last) { draw(last); toast("Slides added.", "ok"); }
+    });
+    const slides = c.slides || [];
+    put(clear(el),
+      h("div", { class: "row" }, h("h3", null, "On air now"), h("span", { class: "spacer" }), h("span", { class: "small muted" }, "Written to the files straight away: no Apply needed.")),
+      field("DLS text", h("div", { class: "row" }, text, ro ? null : btn("Send", { cls: "primary", onclick: saveDls, disabled: !c.dls_file })),
+        { hint: h("span", null, count, c.dls && c.dls.mtime ? ` · updated ${fmtAgo(c.dls.mtime)}` : "", c.dls_file ? h("span", { class: "mono" }, ` · ${c.dls_file}`) : "") }),
+      h("div", { class: "row" }, h("b", null, "Slides"), h("span", { class: "small muted" }, c.slide_dir ? `${slides.length} in ${c.slide_dir}` : "No slide folder set below"), h("span", { class: "spacer" }),
+        ro || !c.slide_dir ? null : btn("Add slides", { icon: "plus", onclick: () => file.click() }), file),
+      c.slides === null && c.slide_dir ? h("div", { class: "small muted" }, "The folder does not exist yet: adding a slide creates it.") : null,
+      slides.length ? h("div", { class: "slide-grid" }, slides.map((x) => h("figure", null,
+        h("img", { src: `${base}/slides/${encodeURIComponent(x.name)}?t=${x.mtime}`, alt: x.name, loading: "lazy" }),
+        h("figcaption", { class: "row tight" }, h("span", { class: "ellipsis grow" }, x.name),
+          ro ? null : iconBtn("trash", "Remove", async () => {
+            if (!(await confirmDialog(`Remove slide ${x.name}?`, { danger: true, okText: "Remove" }))) return;
+            try { draw(await api("DELETE", `${base}/slides/${encodeURIComponent(x.name)}`)); } catch (e) { /* toasted */ }
+          }))))) : null,
+      h("p", { class: "small muted" }, "JPEG or PNG; 320×240 works best. odr-padenc shrinks bigger ones to fit unless it sends slides as they are."));
+  };
+  api("GET", base).then(draw).catch(() => put(clear(el), h("p", { class: "muted" }, "Could not read the DLS file and slides.")));
+  return el;
 }
 
 function userAppPicker(current, ro) {
