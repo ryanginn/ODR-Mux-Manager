@@ -205,14 +205,19 @@ class Workspace:
         self.progress['running'] = False
         self.progress['finished'] = time.time()
 
-    def apply(self, user: str = '', dry_run: bool = False) -> dict:
+    def apply(self, user: str = '', dry_run: bool = False, how: str = 'auto') -> dict:
+        """how: auto (live when it can, else as in Settings) | update (reread/update, restart odr-dabmux
+        when the mux changed) | restart (restart the supervisor service) | none (write the files only)."""
+        if how not in ('auto', 'update', 'restart', 'none'):
+            how = 'auto'
         with self.lock:
             if self._draft is None:
                 return {'ok': True, 'message': 'Nothing to apply.', 'log': []}
             live = self.live()
             draft = self.draft()
             lt, dt = live.texts(), draft.texts()
-            plan = self.live_plan(live, draft) if self.cfg.get('run_commands', True) else None
+            plan = self.live_plan(live, draft) if self.cfg.get('run_commands', True) and how == 'auto' else None
+            reload_mode = how if how in ('update', 'restart') else self.cfg.get('supervisor_reload')
             stamp = time.strftime('%Y%m%d-%H%M%S')
             bdir = self.backup_dir / stamp
             n = 1
@@ -269,7 +274,7 @@ class Workspace:
             live_done = False
             if plan and plan.get('live') and plan.get('mode') == 'reconfigure':
                 # encoders first (new stations' encoders start), then the multiplexer switches over
-                if sup_changed and self.cfg.get('supervisor_reload') != 'restart':
+                if sup_changed and reload_mode != 'restart':
                     self.step('Reloading supervisor: changed encoders restart')
                     try:
                         log += self.supervisor().update()
@@ -301,10 +306,13 @@ class Workspace:
                     msg = 'Applied live, without restarting odr-dabmux.'
                 except Exception as e:
                     log.append(f'live change failed ({e}); restarting odr-dabmux instead')
-            if self.cfg.get('run_commands', True):
+            if how == 'none':
+                log.append('files written only, as chosen: nothing was reloaded or restarted')
+                msg = 'Files written. Nothing was restarted: reload encoders / odr-dabmux yourself.'
+            elif self.cfg.get('run_commands', True):
                 try:
                     if not live_done or sup_changed:
-                        log += self.reload(sup_changed, mux_changed, live)
+                        log += self.reload(sup_changed, mux_changed, live, mode=reload_mode)
                 except Exception as e:
                     ok, msg = False, f'Files were written, but reloading failed: {e}'
                     log.append(msg)
@@ -367,9 +375,10 @@ class Workspace:
                     self._save_draft()
             return res
 
-    def reload(self, sup_changed: bool, mux_changed: bool, live: Optional[Project] = None) -> List[str]:
+    def reload(self, sup_changed: bool, mux_changed: bool, live: Optional[Project] = None,
+               mode: Optional[str] = None) -> List[str]:
         log = []
-        if self.cfg.get('supervisor_reload') == 'restart':
+        if (mode or self.cfg.get('supervisor_reload')) == 'restart':
             # restart the whole supervisor service: every encoder (and odr-dabmux, if supervisor runs it)
             # starts fresh with the new config
             if sup_changed or mux_changed:

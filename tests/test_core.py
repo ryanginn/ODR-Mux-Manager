@@ -663,6 +663,31 @@ def test_structural_changes_still_restart(tmp_path):
         rc.close()
 
 
+def test_apply_how_can_be_chosen(tmp_path):
+    rc = _FakeRC()
+    try:
+        ws, root = _live_ws(tmp_path, rc.port)
+        uid = ws.live().services()[0].key
+        calls = []
+        ws.reload = lambda sup, mux, live=None, mode=None: calls.append((sup, mux, mode)) or [f'reload {mode}']
+        # a live-able change, but a full restart was asked for: nothing goes over the remote control
+        ws.edit(lambda p: p.service(uid).set('label', 'Full Restart'), 'test', 'rename')
+        r = ws.apply('test', how='restart')
+        assert not r['live'] and calls[-1] == (False, True, 'restart')
+        assert not [c for c in rc.cmds if c.startswith('set')]
+        # write only: files change, nothing is reloaded
+        ws.edit(lambda p: p.service(uid).set('label', 'Files Only'), 'test', 'rename')
+        n = len(calls)
+        r = ws.apply('test', how='none')
+        assert r['ok'] and len(calls) == n and ws.live().service(uid).get('label') == 'Files Only'
+        # auto still goes live
+        ws.edit(lambda p: p.service(uid).set('label', 'Live Again'), 'test', 'rename')
+        r = ws.apply('test', how='auto')
+        assert r['live'] and len(calls) == n
+    finally:
+        rc.close()
+
+
 def test_failed_live_change_falls_back_to_restart(tmp_path):
     rc = _FakeRC(fail_on='pty')
     try:
