@@ -573,10 +573,10 @@ def test_dat_inspector_finds_address_mismatch(tmp_path):
 class _FakeRC:
     """Speaks odr-dabmux's telnet remote control: banner, '> ' prompts, 'ok' replies."""
 
-    def __init__(self, fail_on=None):
+    def __init__(self, fail_on=None, reconfigure=None):
         import socket
         import threading
-        self.cmds, self.fail_on = [], fail_on
+        self.cmds, self.fail_on, self.reconfigure = [], fail_on, reconfigure
         self.sock = socket.socket()
         self.sock.bind(('127.0.0.1', 0))
         self.sock.listen(4)
@@ -599,6 +599,10 @@ class _FakeRC:
                     self.cmds.append(line)
                     if line == 'list':
                         rep = 'srv-1\n\tlabel : x\n\tpty : x\n\tptysd : x\nmux\n\treload_linking : x\n'
+                        if self.reconfigure:
+                            rep += '\treconfigure : x\n'
+                    elif line == 'get mux reconfigure':
+                        rep = self.reconfigure or 'none'
                     elif self.fail_on and self.fail_on in line:
                         rep = 'Parameter is not exported'
                     else:
@@ -654,7 +658,7 @@ def test_structural_changes_still_restart(tmp_path):
         plan = ws.live_plan()
         assert not plan['live'] and 'subchannels' in plan['why']
         r = ws.apply('test')
-        assert not r['live'] and not rc.cmds
+        assert not r['live'] and not [c for c in rc.cmds if c.startswith('set')]
     finally:
         rc.close()
 
@@ -791,3 +795,59 @@ def test_simple_linking_generates_and_adopts():
         from odr_mux.validate import check_with_dabmux
         v = check_with_dabmux(p.mux.dumps(), _DABMUX)
         assert v['ok'], v
+
+
+
+def test_patched_mux_takes_structural_changes_live(tmp_path):
+    rc = _FakeRC(reconfigure='ok')
+    try:
+        ws, root = _live_ws(tmp_path, rc.port)
+        sc = ws.live().subchannels()[0].key
+        ws.edit(lambda p: p.subchannel(sc).set('bitrate', '48'), 'test', 'bitrate')
+        plan = ws.live_plan()
+        assert plan['live'] and plan['mode'] == 'reconfigure', plan
+        r = ws.apply('test')
+        assert r['ok'] and r['live'], r
+        assert 'set mux reconfigure 1' in rc.cmds
+        # outputs / general still need a restart
+        ws.edit(lambda p: p.sec('general').set('tist', 'true'), 'test', 'tist')
+        plan = ws.live_plan()
+        assert not plan['live'] and 'general' in plan['why']
+    finally:
+        rc.close()
+
+
+def test_rejected_reconfiguration_restarts(tmp_path):
+    rc = _FakeRC(reconfigure='rejected: total size 900 CU exceeds 864')
+    try:
+        ws, root = _live_ws(tmp_path, rc.port)
+        sc = ws.live().subchannels()[0].key
+        ws.edit(lambda p: p.subchannel(sc).set('bitrate', '48'), 'test', 'bitrate')
+        r = ws.apply('test')
+        assert not r['live'] and any('restarting it instead' in l for l in r['log']), r['log']
+    finally:
+        rc.close()
+
+
+def test_station_off_air_and_back_keeps_everything():
+    from odr_mux import linkage
+    p = Project.load(MPBNL, MPBNL / 'conf.mux', [])
+    before_ids = p.effective_subch_ids()
+    n, cu = len(p.stations()), p.cu_used()
+    linkage.adopt(p)
+    ops.take_off_air(p, '2491', 'today')
+    assert len(p.stations()) == n - 1 and p.cu_used() < cu
+    assert [s['id'] for s in ops.offair_stations(p)] == ['2491']
+    assert p.sec('linking').child('mm-2491') is None                # its linkage set went with it
+    after = p.effective_subch_ids()
+    assert all(after[k] == v for k, v in before_ids.items() if k in after)   # nobody else renumbered
+    with pytest.raises(ops.OpError):
+        ops.take_off_air(p, '2491')
+    ops.put_on_air(p, '2491')
+    assert len(p.stations()) == n and p.cu_used() == cu and not ops.offair_stations(p)
+    assert p.effective_subch_ids()['sub-01'] == before_ids['sub-01']
+    assert p.sec('linking').child('mm-2491') is not None
+    assert p.sec(ops.OFFAIR) is None
+    if _DABMUX:
+        from odr_mux.validate import check_with_dabmux
+        assert check_with_dabmux(p.mux.dumps(), _DABMUX)['ok']

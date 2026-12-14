@@ -51,6 +51,7 @@ const ICONS = {
   login: [["path", "M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4M10 17l5-5-5-5M15 12H3"]],
   braces: [["path", "M8 3H7a2 2 0 0 0-2 2v5a2 2 0 0 1-2 2 2 2 0 0 1 2 2v5c0 1.1.9 2 2 2h1M16 21h1a2 2 0 0 0 2-2v-5c0-1.1.9-2 2-2a2 2 0 0 1-2-2V5a2 2 0 0 0-2-2h-1"]],
   play: [["path", "M5 3l14 9-14 9V3z"]],
+  pause: [["rect", 6, 4, 4, 16, 1], ["rect", 14, 4, 4, 16, 1]],
   arrowDown: [["path", "M12 5v14M19 12l-7 7-7-7"]],
   volume: [["path", "M11 5 6 9H2v6h4l5 4V5zM19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07"]],
   server: [["rect", 2, 2, 20, 8, 2], ["rect", 2, 14, 20, 8, 2], ["path", "M6 6h.01M6 18h.01"]],
@@ -1014,7 +1015,22 @@ async function pageStations(root, parts) {
     h("div", { class: "card" }, h("div", { class: "table-wrap" }, h("table", null,
       h("thead", null, h("tr", null, ["#", "Station", "Codec", "Protection", "CU", "Feed", "Port", "Tag", isEditor() ? "" : null].filter((x) => x !== null).map((x) => h("th", null, x)))), tbody))),
     d.orphans && d.orphans.length ? h("div", { class: "banner amber mt" }, icon("alert"), `Services without a component (not broadcast): ${d.orphans.join(", ")}`) : null,
-    data.length ? h("p", { class: "small muted mt" }, `${data.length} data service(s) are managed under `, h("a", { href: "#/data" }, "Data services"), ".") : null);
+    data.length ? h("p", { class: "small muted mt" }, `${data.length} data service(s) are managed under `, h("a", { href: "#/data" }, "Data services"), ".") : null,
+    offAirCard(d.offair || []));
+}
+
+function offAirCard(list) {
+  if (!list.length) return null;
+  return h("div", { class: "card mt" }, h("div", { class: "card-head" }, h("h2", null, "Off air"),
+      h("span", { class: "small muted" }, "Kept in the config, not broadcast. Put back on air to stage it again.")),
+    h("div", { class: "table-wrap" }, h("table", null,
+      h("thead", null, h("tr", null, ["Station", "SId", "Codec", "CU", "Since", isEditor() ? "" : null].filter((x) => x !== null).map((x) => h("th", null, x)))),
+      h("tbody", null, list.map((o) => h("tr", null,
+        h("td", null, h("b", null, o.label || o.id)), h("td", { class: "mono small" }, o.id),
+        h("td", null, `${o.type || ""} ${o.bitrate ? o.bitrate + "k" : ""}`), h("td", { class: "mono" }, o.cu), h("td", { class: "small muted" }, o.since || ""),
+        isEditor() ? h("td", { class: "nowrap" }, btn("Put on air", { icon: "play", onclick: async () => {
+          try { await api("POST", `/api/stations/${encodeURIComponent(o.id)}/onair`); toast("Staged. Apply under Changes to put it back on air.", "ok"); pokeStatus(); route(); } catch (e) { /* toasted */ }
+        } })) : null))))));
 }
 
 function inputOptions() {
@@ -1178,6 +1194,16 @@ async function stationDetail(root, id, tab) {
   if (tab === "issues") put(body, issueList(s.issues));
 
   const actions = h("div", { class: "row" });
+  if (isEditor() && s.kind !== "data") {
+    actions.appendChild(btn("Take off air", { cls: "ghost", icon: "pause", onclick: () => {
+      const m = modal({ title: `Take ${s.label || id} off air`, body: h("div", { class: "stack" },
+        h("p", null, "The station stops being broadcast but its service, component, subchannel, announcements and linking are kept in the config, so it can be put back on air from the Stations page."),
+        h("p", { class: "small muted" }, "Staged as a change: nothing happens on air until you Apply. With a patched odr-dabmux it goes off air without a restart.")),
+        foot: [btn("Cancel", { onclick: () => m.close() }), btn("Take off air", { cls: "primary", onclick: async () => {
+          try { await api("POST", `/api/stations/${encodeURIComponent(id)}/offair`); m.close(); toast("Staged. Apply under Changes.", "ok"); pokeStatus(); location.hash = "#/stations"; } catch (e) { /* toasted */ }
+        } })] });
+    } }));
+  }
   if (isEditor()) {
     actions.appendChild(btn("Remove station", { cls: "danger ghost", icon: "trash", onclick: async () => {
       location.hash = "#/stations";
@@ -1891,9 +1917,9 @@ async function pageChanges(root) {
       d.stale ? h("div", { class: "banner red" }, icon("alert"), "The files on disk changed since these edits started (someone edited them by hand). Applying will overwrite those changes. Discard the draft to start from the files on disk.") : null,
       h("div", { class: "row" }, h("h3", null, "Unapplied changes"), h("span", { class: "spacer" }),
         isEditor() ? btn("Discard", { cls: "ghost danger", icon: "trash", onclick: async () => { if (await confirmDialog("Throw away all unapplied changes?", { danger: true, okText: "Discard" })) { await api("POST", "/api/draft/discard", {}); pokeStatus(); route(); } } }) : null,
-        isEditor() ? btn("Apply now", { cls: "primary", icon: "zap", onclick: async () => { if (await confirmDialog(d.plan && d.plan.live ? "Write the files and change it on air through the odr-dabmux remote control? Nothing restarts. A backup is taken first." : "Write the files and reload supervisor / odr-dabmux as set in Settings (reread/update, or a full supervisor restart)? A backup is taken first.", { okText: "Apply" })) apply(); } }) : null),
+        isEditor() ? btn("Apply now", { cls: "primary", icon: "zap", onclick: async () => { if (await confirmDialog(d.plan && d.plan.live ? (d.plan.mode === "reconfigure" ? "Write the files and have odr-dabmux switch over to them live? Nothing restarts; if odr-dabmux refuses the change it is restarted instead. A backup is taken first." : "Write the files and change it on air through the odr-dabmux remote control? Nothing restarts. A backup is taken first.") : "Write the files and reload supervisor / odr-dabmux as set in Settings (reread/update, or a full supervisor restart)? A backup is taken first.", { okText: "Apply" })) apply(); } }) : null),
       d.plan && d.plan.mux_changed ? (d.plan.live
-        ? h("div", { class: "banner green" }, icon("zap"), h("div", { class: "grow" }, h("b", null, "Goes on air live: odr-dabmux is not restarted. "), (d.plan.changes || []).join("; ")))
+        ? h("div", { class: "banner green" }, icon("zap"), h("div", { class: "grow" }, h("b", null, "Goes on air live: odr-dabmux is not restarted. "), d.plan.mode === "reconfigure" ? "The patched odr-dabmux switches to the new configuration between frames; stations that are not changed keep playing." : (d.plan.changes || []).join("; ")))
         : h("div", { class: "banner amber" }, icon("alert"), h("div", { class: "grow" }, h("b", null, "odr-dabmux restarts on Apply"), d.plan.why ? ` (${d.plan.why}).` : ".", " Labels, PTY and linking changes on their own go on air without a restart."))) : null,
       h("ul", { class: "small" }, d.log.map((l) => h("li", null, `${fmtDate(l.ts)} · ${l.user}: ${l.summary}`))),
       fsOps.length ? h("div", { class: "banner amber" }, icon("folder"), h("div", { class: "grow" }, h("b", null, "Folder changes: "), h("ul", null, fsOps.map((o) => h("li", { class: "mono small" },

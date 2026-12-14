@@ -282,3 +282,39 @@ def live_plan(live, draft, sups_changed: bool = False, fs_ops: bool = False) -> 
         cmds.append(('mux', 'reload_linking', 1))
         changes.append('linking / frequency information / other services reloaded')
     return {'live': True, 'commands': cmds, 'changes': changes, 'why': ''}
+
+
+# sections a patched odr-dabmux cannot take over with "reconfigure"
+RESTART_SECTIONS = ('general', 'outputs', 'remotecontrol')
+RESTART_ENSEMBLE_KEYS = ('id', 'ecc')
+
+
+def reconfigure_check(live, draft) -> tuple:
+    """(True, '') when a patched odr-dabmux can switch to draft with 'set mux reconfigure 1'."""
+    lt, dt = live.mux.root.to_dict(), draft.mux.root.to_dict()
+    for k in RESTART_SECTIONS:
+        if lt.get(k) != dt.get(k):
+            return False, f'the {k} section changed'
+    le, de = lt.get('ensemble') or {}, dt.get('ensemble') or {}
+    for k in RESTART_ENSEMBLE_KEYS:
+        if isinstance(le, dict) and isinstance(de, dict) and parse_int(le.get(k)) != parse_int(de.get(k)):
+            return False, f'the ensemble {k.upper()} changed'
+    return True, ''
+
+
+def wait_reconfigure(rc: 'RemoteControl', timeout: float = 10.0) -> str:
+    """Ask for a reconfiguration and wait for the result: ok | rejected: … | failed: …"""
+    import time
+    rc.set('mux', 'reconfigure', 1)
+    end = time.time() + timeout
+    st = 'pending'
+    while time.time() < end:
+        time.sleep(0.2)
+        try:
+            st = rc.get('mux', 'reconfigure').strip()
+        except RCError as e:
+            # a failed switch makes odr-dabmux exit: the remote control goes away with it
+            return f'failed: {e}'
+        if st != 'pending':
+            return st
+    return 'failed: no answer within %d seconds' % timeout

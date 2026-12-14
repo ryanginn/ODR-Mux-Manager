@@ -162,8 +162,24 @@ class Workspace:
         plan['mux_changed'] = True
         if plan['live'] and not self.cfg.get('live_apply', True):
             plan.update(live=False, why='live changes are turned off in Settings')
-        if plan['live'] and livectl.RemoteControl.from_project(live, self.cfg) is None:
+        rc = livectl.RemoteControl.from_project(live, self.cfg)
+        if plan['live'] and rc is None:
             plan.update(live=False, why='the mux config has no remotecontrol section (telnetport / zmqendpoint)')
+        plan['mode'] = 'rc' if plan['live'] else 'restart'
+        if not plan['live'] and rc is not None and self.cfg.get('live_apply', True):
+            ok, why = livectl.reconfigure_check(live, draft)
+            if ok:
+                try:
+                    has = rc.features().get('reconfigure')
+                except Exception:
+                    has = False
+                if has:
+                    plan.update(live=True, mode='reconfigure', commands=[('mux', 'reconfigure', 1)],
+                                changes=['the running odr-dabmux loads the new config (no restart)'], why='')
+                else:
+                    plan['why'] += '; the running odr-dabmux has no live reconfiguration (Settings → odr-dabmux)'
+            else:
+                plan['why'] += f'; {why}' if plan['why'] else why
         return plan
 
     def send_live(self, project: Project, commands) -> List[str]:
@@ -251,7 +267,31 @@ class Workspace:
             # 4. reload processes
             ok, msg = True, 'Applied.'
             live_done = False
-            if plan and plan.get('live'):
+            if plan and plan.get('live') and plan.get('mode') == 'reconfigure':
+                # encoders first (new stations' encoders start), then the multiplexer switches over
+                if sup_changed and self.cfg.get('supervisor_reload') != 'restart':
+                    self.step('Reloading supervisor: changed encoders restart')
+                    try:
+                        log += self.supervisor().update()
+                    except Exception as e:
+                        log.append(f'supervisor reload failed: {e}')
+                    sup_changed = False
+                if not sup_changed:
+                    self.step('odr-dabmux loads the new config (no restart)')
+                    rc = livectl.RemoteControl.from_project(live, self.cfg)
+                    try:
+                        res = livectl.wait_reconfigure(rc)
+                    except Exception as e:
+                        res = f'rejected: {e}'
+                    if res == 'ok':
+                        log.append('odr-dabmux switched to the new config without restarting')
+                        live_done, mux_changed = True, False
+                        msg = 'Applied live: odr-dabmux switched over without restarting.'
+                    elif res.startswith('failed'):
+                        log.append(f'odr-dabmux could not switch over ({res}); it restarts with the new config')
+                    else:
+                        log.append(f'odr-dabmux did not take the new config live ({res}); restarting it instead')
+            elif plan and plan.get('live'):
                 self.step('Changing it on air (no restart)')
                 try:
                     log += self.send_live(Project.from_texts(live.root, live.mux_path, dt, settings=self.settings()),

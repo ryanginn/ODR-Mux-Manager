@@ -364,7 +364,21 @@ def list_stations():
     reveal = current_user()['role'] == 'admin' and request.args.get('reveal') == '1'
     return jsonify(stations=[_station_public(s, current_user(), reveal) for s in p.stations()],
                    orphans=p.orphan_services(), cu_used=p.cu_used(), cu_total=TOTAL_CU,
-                   draft=ws().draft_info())
+                   draft=ws().draft_info(), offair=ops.offair_stations(p))
+
+
+@bp.post('/api/stations/<sid>/offair')
+@require('editor')
+def station_offair(sid):
+    _edit(lambda p: ops.take_off_air(p, sid, time.strftime('%Y-%m-%d %H:%M')), f'station {sid}: take off air')
+    return jsonify(ok=True)
+
+
+@bp.post('/api/stations/<sid>/onair')
+@require('editor')
+def station_onair(sid):
+    _edit(lambda p: ops.put_on_air(p, sid), f'station {sid}: put on air')
+    return jsonify(ok=True)
 
 
 @bp.get('/api/stations/<sid>')
@@ -838,7 +852,7 @@ def get_draft():
     if info['pending']:
         try:
             plan = ws().live_plan()
-            info['plan'] = {k: plan.get(k) for k in ('mux_changed', 'live', 'changes', 'why')}
+            info['plan'] = {k: plan.get(k) for k in ('mux_changed', 'live', 'mode', 'changes', 'why')}
         except Exception as e:  # never let the preview break the page
             info['plan'] = {'mux_changed': True, 'live': False, 'changes': [], 'why': str(e)}
     return jsonify(info)
