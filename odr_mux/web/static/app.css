@@ -147,6 +147,8 @@ code, .mono { font-family: var(--mono); font-size: 12.5px; }
 .hidden { display: none !important; }
 .muted { color: var(--muted); }
 .small { font-size: 12px; }
+.text-red { color: var(--red); }
+.sched-action { padding: 12px 16px; }
 .grow { flex: 1; }
 .row { display: flex; align-items: center; gap: 10px; }
 .row.wrap { flex-wrap: wrap; }

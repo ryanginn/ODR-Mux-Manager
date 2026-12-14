@@ -848,6 +848,105 @@ def test_station_off_air_and_back_keeps_everything():
     assert p.effective_subch_ids()['sub-01'] == before_ids['sub-01']
     assert p.sec('linking').child('mm-2491') is not None
     assert p.sec(ops.OFFAIR) is None
+    # two off air, back in either order: everything is where it was
+    order = lambda q: [[n.key for n in q.sec(x).children] for x in ('services', 'subchannels', 'components')]
+    ref = order(p)
+    for first, second in (('2491', '2495'), ('2495', '2491')):
+        ops.take_off_air(p, '2491')
+        ops.take_off_air(p, '2495')
+        ops.put_on_air(p, first)
+        ops.put_on_air(p, second)
+        assert order(p) == ref
+    assert ops.POS not in p.mux.dumps()
     if _DABMUX:
         from odr_mux.validate import check_with_dabmux
         assert check_with_dabmux(p.mux.dumps(), _DABMUX)['ok']
+
+
+def test_scheduler_rename_window_and_regional_split(tmp_path):
+    from datetime import datetime
+    from odr_mux import scheduler as sm
+    rc = _FakeRC()
+    try:
+        ws, root = _live_ws(tmp_path, rc.port)
+        sts = [s for s in ws.live().stations() if s['kind'] != 'data']
+        a, b = sts[0], sts[1]
+        sch = sm.Scheduler(ws, ws.cfg)
+        with pytest.raises(sm.ScheduleError):
+            sch.create({'name': 'x', 'repeat': 'weekly', 'days': [], 'start': '10:00', 'actions': []})
+        ev = sch.create({'name': 'Evening name', 'repeat': 'weekly', 'days': [0, 1, 2, 3, 4], 'start': '18:00',
+                         'end': '20:00', 'actions': [{'type': 'label', 'station': a['id'], 'label': 'Evening Show'},
+                                                     {'type': 'pty', 'station': a['id'], 'pty': 7}]},
+                         now=datetime(2026, 12, 14, 12, 0))
+        # a user's unapplied change must be left alone, and must not undo the scheduled one
+        ws.edit(lambda p: p.service(b['service_uid']).set('label', 'Draft Label'), 'u', 'draft')
+        mon = datetime(2026, 12, 14, 17, 59)          # a Monday
+        sch.tick(mon)
+        assert ws.live().station(a['id'])['label'] == a['label']
+        sch.tick(datetime(2026, 12, 14, 18, 0, 30))
+        live = ws.live()
+        assert live.station(a['id'])['label'] == 'Evening Show'
+        assert live.service(a['service_uid']).get('pty') == '7'
+        assert live.station(b['id'])['label'] == b['label']            # draft not applied early
+        assert ws.has_draft()
+        d = ws.draft()
+        assert d.station(b['id'])['label'] == 'Draft Label' and d.station(a['id'])['label'] == 'Evening Show'
+        assert f'set {a["service_uid"]} label Evening Show,Evening ' in rc.cmds or \
+            any(c.startswith(f'set {a["service_uid"]} label Evening Show') for c in rc.cmds)
+        ov = sch.overview(datetime(2026, 12, 14, 19, 0))
+        assert ov['events'][0]['active']
+        sch.tick(datetime(2026, 12, 14, 19, 0))                       # still inside: nothing
+        sch.tick(datetime(2026, 12, 14, 20, 0, 5))
+        live = ws.live()
+        assert live.station(a['id'])['label'] == a['label']
+        assert live.service(a['service_uid']).get('pty') == (a['service'] or {}).get('pty')
+        assert ws.draft().station(a['id'])['label'] == a['label']      # draft follows the revert
+        assert not sch.overview()['events'][0]['active']
+        sch.tick(datetime(2026, 12, 14, 20, 30))                      # same day: does not run again
+        assert not [h for h in sch.overview()['history'] if h['phase'] == 'missed']
+        assert ws.live().station(a['id'])['label'] == a['label']
+        # a start the manager slept through without an end window is marked missed, not run late
+        ev2 = sch.create({'name': 'once', 'repeat': 'once', 'date': '2026-12-15', 'start': '09:00',
+                          'actions': [{'type': 'label', 'station': a['id'], 'label': 'Late'}]},
+                         now=datetime(2026, 12, 14, 21, 0))
+        sch.tick(datetime(2026, 12, 15, 11, 0))
+        assert ws.live().station(a['id'])['label'] == a['label']
+        assert sch.overview()['history'][0]['phase'] == 'missed'
+        ws.discard()
+
+        # regional split: B goes off air (prepared), then at the split time A drops its bitrate and
+        # B comes back on air; at the end it is put back as it was
+        def prep(p):
+            for k in (b['id'], '2509', '2503'):         # the fixture mux is over-full: make room
+                ops.take_off_air(p, k, 'prep')
+        ws.edit(prep, 'u', 'prep')
+        ws.apply('u')
+        cu_before = ws.live().cu_used()
+        split = sch.create({'name': 'Regional', 'repeat': 'once', 'date': '2026-12-16', 'start': '07:00',
+                            'end': '09:00', 'actions': [{'type': 'bitrate', 'station': a['id'], 'bitrate': 96},
+                                                        {'type': 'onair', 'station': b['id']}]},
+                            now=datetime(2026, 12, 15, 12, 0))
+        sch.tick(datetime(2026, 12, 16, 7, 1))
+        live = ws.live()
+        assert live.station(b['id']), sch.overview()['history'][0]['message']
+        assert live.station(a['id'])['bitrate'] == 96
+        sch.tick(datetime(2026, 12, 16, 9, 0))
+        live = ws.live()
+        assert live.station(b['id']) is None and b['id'] in [o['id'] for o in ops.offair_stations(live)], sch.overview()['history'][:1]
+        assert live.station(a['id'])['bitrate'] == 128
+        assert live.cu_used() == cu_before
+        # deleting a running event puts things back first
+        sch.start_now(split['id'], now=datetime(2026, 12, 16, 8, 0))
+        assert sch.overview()['events'][0]['active']
+        assert ws.live().station(b['id'])
+        assert sch.delete(split['id'])['ok']
+        assert ws.live().station(b['id']) is None and sch.event(split['id']) is None
+        # a change the checks refuse is not written
+        sch.precheck = lambda p: 'refused for the test'
+        ev3 = sch.create({'name': 'bad', 'repeat': 'once', 'date': '2026-12-17', 'start': '10:00',
+                          'actions': [{'type': 'label', 'station': a['id'], 'label': 'Nope'}]},
+                         now=datetime(2026, 12, 15, 12, 0))
+        r = sch.start_now(ev3['id'])
+        assert not r['ok'] and ws.live().station(a['id'])['label'] == a['label']
+    finally:
+        rc.close()

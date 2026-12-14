@@ -16,7 +16,7 @@ from ..encoders import Args
 from ..infofile import parse_int
 from .. import linkage
 from ..project import Project, merge_json, find_mux_files, find_supervisor_files
-from ..secrets import mask, has_secret
+from ..secrets import mask, has_secret, unmask
 from . import (ApiError, COOKIE, ROLES, allowed_stations, audit, client_ip, current_user, is_editor, is_viewer,
                json_body, require)
 
@@ -550,6 +550,107 @@ def test_dynpty(sid):
         pty = parse_int(svc.get('pty'), 0)
     return jsonify(ok=True, value=r['value'], why=r['why'], pty=pty,
                    name=PTY_NAMES[pty] if isinstance(pty, int) else None)
+
+
+# ===================================================================== scheduler
+def sched():
+    return current_app.config.get('SCHEDULER')
+
+
+def _sched_public(ev: dict) -> dict:
+    ev = dict(ev)
+    ev['actions'] = [{**a, 'input': mask(a['input'])} if a.get('input') else a for a in ev.get('actions', [])]
+    return ev
+
+
+def _sched_body(old: dict | None) -> dict:
+    body = json_body()
+    olds = [a for a in (old or {}).get('actions', []) if a.get('input')]
+    for a in body.get('actions') or []:
+        if a.get('input'):
+            prev = next((o['input'] for o in olds if o['station'] == a.get('station')), None)
+            a['input'] = unmask(a['input'], prev) if prev else a['input']
+    return body
+
+
+@bp.get('/api/schedule')
+@require('viewer')
+def get_schedule():
+    from ..dynpty import PTY_NAMES
+    if not sched():
+        raise ApiError('The scheduler is not available.')
+    out = sched().overview()
+    out['events'] = [_sched_public(e) for e in out['events']]
+    stations = []
+    if ws().configured:
+        p = ws().live()
+        stations = [{'id': s['id'], 'label': s['label'], 'shortlabel': s.get('shortlabel'), 'bitrate': s['bitrate'],
+                     'pty': parse_int((s['service'] or {}).get('pty'), 0), 'local': s['feed'] == 'local',
+                     'input': mask((s.get('encoder') or {}).get('input') or ''), 'offair': False}
+                    for s in p.stations() if s['kind'] != 'data']
+        stations += [{'id': o['id'], 'label': o['label'], 'bitrate': o['bitrate'], 'offair': True}
+                     for o in ops.offair_stations(p)]
+        out['cu_used'], out['cu_total'] = p.cu_used(), TOTAL_CU
+    out['stations'] = stations
+    out['pty_names'] = PTY_NAMES
+    out['dynpty'] = sorted(k for k, c in (dyn().configs() if dyn() else {}).items() if c.get('enabled'))
+    return jsonify(out)
+
+
+@bp.post('/api/schedule')
+@require('editor')
+def create_schedule():
+    from ..scheduler import ScheduleError
+    try:
+        ev = sched().create(_sched_body(None), current_user()['username'])
+    except ScheduleError as e:
+        raise ApiError(str(e))
+    audit('schedule.create', ev['name'])
+    return jsonify(ok=True, id=ev['id'])
+
+
+@bp.put('/api/schedule/<eid>')
+@require('editor')
+def update_schedule(eid):
+    from ..scheduler import ScheduleError
+    try:
+        ev = sched().update(eid, _sched_body(sched().event(eid)))
+    except ScheduleError as e:
+        raise ApiError(str(e))
+    audit('schedule.update', ev['name'])
+    return jsonify(ok=True)
+
+
+@bp.delete('/api/schedule/<eid>')
+@require('editor')
+def delete_schedule(eid):
+    ev = sched().event(eid)
+    if not ev:
+        raise ApiError('No such event.', 404)
+    res = sched().delete(eid, current_user()['username'])
+    if not res.get('written', res.get('ok')):
+        raise ApiError(f'Could not put back what the event changed, so it was kept: {res.get("message")}')
+    audit('schedule.delete', ev['name'])
+    return jsonify(ok=True)
+
+
+@bp.post('/api/schedule/<eid>/<action>')
+@require('editor')
+def run_schedule(eid, action):
+    from ..scheduler import ScheduleError
+    ev = sched().event(eid)
+    if not ev or action not in ('start', 'end'):
+        raise ApiError('No such event.', 404)
+    try:
+        res = (sched().start_now(eid, current_user()['username']) if action == 'start'
+               else sched().end_now(eid, current_user()['username']))
+    except ScheduleError as e:
+        raise ApiError(str(e))
+    audit(f'schedule.{action}', ev['name'], {'ok': res.get('ok'), 'message': res.get('message')})
+    if mon():
+        mon()._project_cache = (0, None)
+    return jsonify(ok=bool(res.get('ok')), message=res.get('message', ''), live=bool(res.get('live')),
+                   log=res.get('log', []))
 
 
 def _norm_sid(v):

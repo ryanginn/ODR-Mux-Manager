@@ -1,4 +1,4 @@
-From 6ba9b2c06c56af005dde80dd50d9fc4bebfb0ab8 Mon Sep 17 00:00:00 2001
+From 31d44b15d751d0727638447951f62174bf5d0b2b Mon Sep 17 00:00:00 2001
 From: ODR Mux Manager <noreply@localhost>
 Date: Mon, 14 Dec 2026 16:07:25 +0000
 Subject: [PATCH] Live reconfiguration over the remote control
@@ -13,7 +13,8 @@ mode and FIG scheduler still need a restart.
 ---
  src/DabMultiplexer.cpp | 215 +++++++++++++++++++++++++++++++++++++++++
  src/DabMultiplexer.h   |   9 ++
- 2 files changed, 224 insertions(+)
+ src/input/Zmq.cpp      |  19 +++-
+ 3 files changed, 242 insertions(+), 1 deletion(-)
 
 diff --git a/src/DabMultiplexer.cpp b/src/DabMultiplexer.cpp
 index 1d580ec..295d29d 100644
@@ -300,6 +301,43 @@ index 63e7edf..7108be9 100644
          DabMultiplexerConfig& m_config;
  
          MuxTime m_time;
+diff --git a/src/input/Zmq.cpp b/src/input/Zmq.cpp
+index 2997c53..7cb72eb 100644
+--- a/src/input/Zmq.cpp
++++ b/src/input/Zmq.cpp
+@@ -243,6 +243,14 @@ int ZmqBase::setBitrate(int bitrate)
+         throw invalid_argument("Invalid bitrate " + to_string(bitrate) + " for " + m_name);
+     }
+ 
++    if (m_bitrate > 0 and m_bitrate != bitrate) {
++        // Live reconfiguration changed the subchannel bitrate: frames already
++        // buffered have the old size. Drop them and pre-buffer again.
++        etiLog.level(info) << "inputZMQ " << m_rc_name << " bitrate " <<
++            m_bitrate << " -> " << bitrate << ", buffer cleared";
++        m_frame_buffer.clear();
++        m_prebuf_current = m_config.prebuffering;
++    }
+     m_bitrate = bitrate;
+     return bitrate;
+ }
+@@ -324,7 +332,16 @@ size_t ZmqBase::readFrame(uint8_t* buffer, size_t size)
+         /* Normal situation, give a frame from the frame_buffer */
+         auto& newframe = m_frame_buffer.front();
+         if (newframe.size() != size) {
+-            throw logic_error("Inconsistent ZMQ sizes");
++            // Frames of another size (bitrate changed while they were
++            // buffered): drop them rather than stop the multiplexer.
++            etiLog.level(warn) << "inputZMQ " << m_rc_name <<
++                " dropping buffered frames of " << newframe.size() <<
++                " B, need " << size << " B";
++            m_frame_buffer.clear();
++            m_prebuf_current = m_config.prebuffering;
++            m_stats.notifyUnderrun();
++            memset(buffer, 0, size);
++            return size;
+         }
+         memcpy(buffer, newframe.data(), newframe.size());
+         m_frame_buffer.pop_front();
 -- 
 2.43.0
 

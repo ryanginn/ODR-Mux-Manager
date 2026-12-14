@@ -176,3 +176,32 @@ def test_linking_dynpty_and_dabmux_endpoints(env):
     # odr-dabmux card: status works without the builder; requests need it installed
     assert a.get('/api/dabmux').status_code == 200
     assert a.post('/api/dabmux', json={'action': 'rm -rf'}, headers=ah).status_code == 400
+
+
+def test_schedule_endpoints(env):
+    app, cfg, root = env
+    c = app.test_client()
+    c.post('/api/setup', json={'token': 'tok123', 'username': 'admin', 'password': 'a-long-password-1'}, headers=H)
+    a, ah = login(app, 'admin', 'a-long-password-1')
+    d = a.get('/api/schedule').json
+    assert d['events'] == [] and d['stations']
+    sid = d['stations'][0]['id']
+    ev = {'name': 'Late show', 'repeat': 'weekly', 'days': [5, 6], 'start': '22:00', 'end': '23:30',
+          'actions': [{'type': 'label', 'station': sid, 'label': 'Late Show'},
+                      {'type': 'source', 'station': sid, 'input': 'https://u:secret@example.com/live?key=abc'}]}
+    assert a.post('/api/schedule', json={**ev, 'start': '25:00'}, headers=ah).status_code == 400
+    assert a.post('/api/schedule', json={**ev, 'actions': [{'type': 'label', 'station': sid, 'label': 'x' * 17}]},
+                  headers=ah).status_code == 400
+    r = a.post('/api/schedule', json=ev, headers=ah)
+    assert r.status_code == 200, r.json
+    eid = r.json['id']
+    got = a.get('/api/schedule').json['events'][0]
+    assert got['next'] and 'secret' not in json.dumps(got) and 'abc' not in json.dumps(got)
+    # saving it back masked keeps the real source
+    r = a.put(f'/api/schedule/{eid}', json={**got, 'name': 'Late show 2'}, headers=ah)
+    assert r.status_code == 200
+    stored = app.config['SCHEDULER'].event(eid)
+    assert stored['name'] == 'Late show 2' and 'secret' in stored['actions'][1]['input']
+    assert a.post('/api/schedule/nope/start', headers=ah).status_code == 404
+    assert a.delete(f'/api/schedule/{eid}', headers=ah).status_code == 200
+    assert a.get('/api/schedule').json['events'] == []

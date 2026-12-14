@@ -16,6 +16,9 @@ Adds one remote-control parameter to the `mux` module:
 * Subchannels whose input (same URI, same kind of input) already exists keep it: their sockets and
   buffers are not touched, so those stations carry on without a gap.
 * New inputs are opened and inputs that are no longer used are closed.
+* When a ZMQ input's bitrate changes, the frames it had buffered at the old size are dropped and it
+  pre-buffers again (stock odr-dabmux stops with "Inconsistent ZMQ sizes" there). A frame of the
+  wrong size in a ZMQ buffer is dropped with a warning instead of stopping the multiplexer.
 * The ensemble id, ECC, transmission mode, FIG scheduler, outputs and the general and remotecontrol
   sections still need a restart.
 * If opening a new input fails half-way, odr-dabmux exits, so supervisor starts it again with the

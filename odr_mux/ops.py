@@ -616,11 +616,15 @@ def _rerender(node: Node):
         _rerender(c)
 
 
-def _move(node: Node, to: Node):
+def _move(node: Node, to: Node, index: Optional[int] = None):
     if node.parent is not None:
         node.parent.remove(node)
     _rerender(node)
-    to.append(node)
+    to.append(node, None if index is None else min(index, len(to.children or [])))
+
+
+POS = 'odr-mux-manager-position'     # where a node was before it went off air
+NEXT = 'odr-mux-manager-before'       # ... and the node that followed it
 
 
 def take_off_air(p: Project, key: str, since: str = '') -> dict:
@@ -660,6 +664,13 @@ def take_off_air(p: Project, key: str, since: str = '') -> dict:
     for ls in (lk.children if lk is not None and lk.children else []):
         if svc_uid and ls.get('keyservice') == svc_uid:
             moves.append(('linking', ls))
+    for where, node in moves:
+        if node is not None and node.parent is not None and node.parent.children:
+            sibs = node.parent.children
+            i = sibs.index(node)
+            node.set(POS, str(i))
+            if i + 1 < len(sibs):
+                node.set(NEXT, sibs[i + 1].key, quoted=True)
     for where, node in moves:
         if node is None:
             continue
@@ -701,8 +712,15 @@ def put_on_air(p: Project, key: str) -> dict:
             target = p.sec('ensemble', create=True).block('announcements')
         else:
             target = p.sec(where, create=True)
-        for node in list(part.children or []):
-            _move(node, target)
+        # back where they were, so the file reads as before
+        for node in sorted(part.children or [], key=lambda n: parse_int(n.get(POS), 10 ** 6)):
+            pos = parse_int(node.get(POS))
+            nxt = target.child(node.get(NEXT)) if node.get(NEXT) else None
+            if nxt is not None and nxt in (target.children or []):
+                pos = target.children.index(nxt)
+            node.remove(POS)
+            node.remove(NEXT)
+            _move(node, target, pos)
     sec.remove(blk)
     if not sec.children:
         p.mux.root.remove(sec)

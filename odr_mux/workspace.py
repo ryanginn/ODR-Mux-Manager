@@ -313,6 +313,60 @@ class Workspace:
             return {'ok': ok, 'message': msg, 'backup': bdir.name, 'log': log, 'stopped': stop_ops,
                     'mux_changed': mux_changed, 'live': live_done}
 
+    def apply_change(self, fn, user: str = 'scheduler', summary: str = '', precheck=None) -> dict:
+        """Apply one change on its own, leaving any unapplied draft alone.
+
+        fn(project) changes the project as ops do. The draft a user is working on is set aside, the
+        change goes on air from the live files, and then the same change is made to the draft too,
+        so it neither gets applied early nor undoes the change on its next Apply. precheck(project)
+        may return an error text to refuse the change before anything is written.
+        """
+        with self.lock:
+            if self.progress.get('running'):
+                return {'ok': False, 'message': 'An Apply or rollback is running.', 'log': []}
+            stash = self._draft
+            self._draft = None
+            res = {'ok': False, 'message': 'not applied', 'log': []}
+            try:
+                self.edit(fn, user, summary)
+                if self._draft is None:
+                    res = {'ok': True, 'message': 'Already as scheduled: nothing to change.', 'log': [], 'live': True}
+                else:
+                    err = precheck(self.draft()) if precheck else None
+                    if err:
+                        self._draft = None
+                        res = {'ok': False, 'message': err, 'log': []}
+                    else:
+                        self.begin('scheduled change')
+                        try:
+                            res = self.apply(user)
+                        finally:
+                            self.end()
+            except Exception as e:
+                self._draft = None
+                res = {'ok': False, 'message': str(e), 'log': []}
+            finally:
+                if stash is not None:
+                    if res.get('ok'):
+                        try:
+                            p = Project.from_texts(self.cfg['project_root'], self.cfg['mux_path'], stash['texts'],
+                                                   settings=self.settings())
+                            fn(p)
+                            stash['texts'] = p.texts()
+                        except Exception as e:
+                            res.setdefault('log', []).append(f'the unapplied changes could not take this change too: {e}')
+                        try:
+                            stash['base'] = _hash_texts(self.live().texts())
+                        except Exception:
+                            pass
+                        stash.setdefault('log', []).append({'ts': time.time(), 'user': user,
+                                                            'summary': f'{summary} (already on air)'})
+                    self._draft = stash
+                    if not stash.get('fs') and self._is_noop(stash['texts']):
+                        self._draft = None
+                    self._save_draft()
+            return res
+
     def reload(self, sup_changed: bool, mux_changed: bool, live: Optional[Project] = None) -> List[str]:
         log = []
         if self.cfg.get('supervisor_reload') == 'restart':

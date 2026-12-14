@@ -527,6 +527,7 @@ const NAV = [
   ["CONFIGURE", [
     ["linking", "Linking & FI", "link", isViewer],
     ["announcements", "Announcements", "alert", isViewer],
+    ["schedule", "Schedule", "clock", isViewer],
     ["data", "Data services", "database", isViewer],
     ["dmb", "DMB", "tv", isViewer],
     ["outputs", "Mux settings", "server", isViewer],
@@ -635,7 +636,7 @@ function route() {
   const content = h("div", { class: "page" });
   trackDirty(content);
   clear(shellEls.content).appendChild(content);
-  const pages = { monitor: pageMonitor, stations: pageStations, ensemble: pageEnsemble, linking: pageLinking, announcements: pageAnnouncements,
+  const pages = { monitor: pageMonitor, stations: pageStations, ensemble: pageEnsemble, linking: pageLinking, announcements: pageAnnouncements, schedule: pageSchedule,
     data: pageData, dmb: pageDmb, outputs: pageOutputs, checks: pageChecks, changes: pageChanges, files: pageFiles,
     import: pageImport, users: pageUsers, settings: pageSettings, audit: pageAudit, account: pageAccount };
   let fn = pages[key] || pageMonitor;
@@ -1749,6 +1750,158 @@ async function withProgress(title, promise) {
 }
 
 /* simple linking: FM + other DAB multiplexes per station (generates linking / FI / other-services) */
+/* ============================== schedule ============================== */
+
+const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const ACTION_KINDS = [["label", "Rename"], ["pty", "Set PTY"], ["source", "Switch source"], ["bitrate", "Change bitrate"],
+  ["onair", "Put on air"], ["offair", "Take off air"]];
+
+function whenText(e) {
+  const span = e.end ? `${e.start}–${e.end}` : `at ${e.start}`;
+  if (e.repeat === "once") return `${e.date} ${span}`;
+  const d = e.days || [];
+  const days = d.length === 7 ? "Every day" : d.join() === "0,1,2,3,4" ? "Weekdays" : d.join() === "5,6" ? "Weekends" : d.map((x) => DAYS[x]).join(", ");
+  return `${days} ${span}`;
+}
+
+async function pageSchedule(root) {
+  setCrumbs("Schedule");
+  const d = await api("GET", "/api/schedule");
+  const ed = isEditor();
+  const run = async (e, what) => {
+    try {
+      const r = await api("POST", `/api/schedule/${e.id}/${what}`);
+      toast(r.message || (r.ok ? "Done." : "Failed."), r.ok ? "ok" : "error"); pokeStatus(); route();
+    } catch (err) { route(); }
+  };
+  const del = async (e) => {
+    if (!(await confirmDialog(e.active ? `"${e.name}" is running: what it changed is put back first, then it is deleted.` : `Delete "${e.name}"?`, { okText: "Delete", danger: true }))) return;
+    try { await api("DELETE", `/api/schedule/${e.id}`); toast("Deleted.", "ok"); route(); } catch (err) { /* toasted */ }
+  };
+  const status = (e) => {
+    if (e.active) return h("span", { class: "chip green" }, icon("zap"), `running until ${e.end_text}`);
+    const parts = [];
+    if (!e.enabled) parts.push(h("span", { class: "chip" }, "paused"));
+    else if (e.next_text) parts.push(h("div", { class: "small" }, "next ", h("b", null, e.next_text)));
+    else parts.push(h("span", { class: "small muted" }, "no more runs"));
+    if (e.last) parts.push(h("div", { class: "small " + (e.last.ok ? "muted" : "text-red") }, `${e.last.phase} ${e.last.text}: ${e.last.ok ? "ok" : e.last.message}`));
+    return h("div", null, parts);
+  };
+  const rows = d.events.map((e) => h("tr", null,
+    h("td", null, h("b", null, e.name), h("div", { class: "small muted" }, e.summary.join(" · "))),
+    h("td", { class: "nowrap" }, whenText(e)),
+    h("td", null, status(e)),
+    ed ? h("td", { class: "nowrap" },
+      e.active ? btn("End now", { cls: "sm ghost", icon: "pause", onclick: () => run(e, "end") }) : btn("Run now", { cls: "sm ghost", icon: "play", onclick: () => run(e, "start") }),
+      iconBtn("edit", "Edit", () => scheduleEditor(d, e)), iconBtn("trash", "Delete", () => del(e))) : null));
+  put(root,
+    h("div", { class: "page-head" }, h("div", null, h("h1", null, "Schedule"),
+      h("p", null, `Timed changes: renames, PTY, source switches, stations on and off air, regional splits. Server time: ${d.now_text}${d.tz ? " " + d.tz : ""}.`)),
+      h("span", { class: "spacer" }), ed ? h("div", { class: "row" },
+        btn("Regional split", { icon: "shuffle", onclick: () => scheduleEditor(d, null, "split") }),
+        btn("New event", { cls: "primary", icon: "plus", onclick: () => scheduleEditor(d, null) })) : null),
+    h("div", { class: "banner blue" }, icon("info"), h("div", { class: "grow" },
+      "Each event is applied on its own when its time comes; unapplied changes in the draft are left alone (and get the scheduled change too). ",
+      "With an end time, what it changed is put back at the end. Renames and PTY go on air without a restart; with the patched odr-dabmux (Settings → odr-dabmux) so do bitrate changes and stations on/off air. A source switch restarts that station's encoder.")),
+    h("div", { class: "card mt" }, d.events.length ? h("div", { class: "table-wrap" }, h("table", null,
+      h("thead", null, h("tr", null, ["Event", "When", "Status", ed ? "" : null].filter((x) => x !== null).map((x) => h("th", null, x)))),
+      h("tbody", null, rows))) : h("div", { class: "card-pad muted" }, "Nothing scheduled yet.")),
+    d.history.length ? h("details", { class: "advanced mt" }, h("summary", null, `History (${d.history.length})`),
+      h("div", { class: "table-wrap" }, h("table", null, h("tbody", null, d.history.map((x) => h("tr", null,
+        h("td", { class: "nowrap small" }, x.text), h("td", null, x.name), h("td", { class: "small" }, x.phase),
+        h("td", { class: "small " + (x.ok ? "muted" : "text-red") }, x.ok ? (x.live ? "ok, live" : "ok") : x.message))))))) : null);
+}
+
+function scheduleEditor(d, ev, preset) {
+  const st = d.stations;
+  const stOpts = (offair) => st.filter((s) => offair === undefined || s.offair === offair).map((s) => [s.id, `${s.label} · ${s.id}${s.offair ? " (off air)" : ""}`]);
+  const today = new Date().toISOString().slice(0, 10);
+  const e = ev || (preset === "split"
+    ? { name: "Regional split", repeat: "weekly", days: [0, 1, 2, 3, 4], start: "07:00", end: "09:00", enabled: true,
+        actions: [{ type: "bitrate", station: (st.find((s) => !s.offair) || {}).id, bitrate: 64 }, { type: "onair", station: (st.find((s) => s.offair) || {}).id }] }
+    : { name: "", repeat: "once", date: today, days: [0, 1, 2, 3, 4], start: "", end: "", enabled: true, actions: [{ type: "label", station: (st[0] || {}).id }] });
+  const name = inp(e.name, { maxlength: 80, placeholder: "Breakfast opt-out" });
+  let repeat = e.repeat || "once";
+  const date = inp(e.date || today, { type: "date" });
+  const dayBoxes = DAYS.map((l, i) => toggle(l, (e.days || []).includes(i)));
+  const start = inp(e.start, { type: "time" });
+  const end = inp(e.end || "", { type: "time" });
+  const enabled = toggle("Enabled", e.enabled !== false);
+  const seg = h("div", { class: "segmented" });
+  const dateField = field("Date", date);
+  const daysField = h("div", { class: "field" }, h("label", null, "Days"), h("div", { class: "row wrap" }, dayBoxes.map((b) => b.el)));
+  const drawRepeat = () => {
+    clear(seg);
+    [["once", "Once"], ["weekly", "Weekly"]].forEach(([k, l]) => seg.appendChild(h("button", { class: repeat === k ? "on" : "", onclick: () => { repeat = k; drawRepeat(); } }, l)));
+    dateField.classList.toggle("hidden", repeat !== "once"); daysField.classList.toggle("hidden", repeat !== "weekly");
+  };
+  const actions = h("div", { class: "stack" });
+  const addAction = (a = {}) => {
+    const type = sel(a.type || "label", ACTION_KINDS);
+    const station = sel(a.station || "", []);
+    const params = h("div", { class: "grid-2" });
+    const vals = {};
+    const row = h("div", { class: "card card-pad stack sched-action" });
+    const draw = () => {
+      const t = type.value;
+      const keep = station.value || a.station;
+      clear(station); stOpts(t === "onair" ? true : t === "offair" ? false : t === "source" || t === "bitrate" || t === "label" || t === "pty" ? false : undefined)
+        .forEach(([v, l]) => station.appendChild(h("option", { value: v, selected: v === keep }, l)));
+      const s = st.find((x) => x.id === station.value) || {};
+      clear(params);
+      Object.keys(vals).forEach((k) => delete vals[k]);
+      if (t === "label") {
+        vals.label = inp(a.label ?? "", { maxlength: 16, placeholder: s.label || "" });
+        vals.shortlabel = inp(a.shortlabel ?? "", { maxlength: 8, placeholder: "first 8 letters" });
+        put(params, field("New label", vals.label, { max: 16 }), field("Short label", vals.shortlabel, { max: 8, hint: "Letters taken from the label." }));
+      } else if (t === "pty") {
+        vals.pty = sel(a.pty ?? s.pty ?? 0, (d.pty_names || []).map((n, i) => [i, `${i} · ${n}`]));
+        put(params, field("PTY", vals.pty), (d.dynpty || []).includes(station.value) ? h("div", { class: "banner amber" }, icon("alert"), "This station has dynamic PTY on: it will set its own PTY again at its next poll.") : h("span"));
+      } else if (t === "bitrate") {
+        vals.bitrate = inp(a.bitrate ?? s.bitrate ?? "", { type: "number", min: 8, max: 384, step: 8 });
+        put(params, field("Bitrate (kbps)", vals.bitrate, { hint: `Now ${s.bitrate || "?"} kbps. The protection level stays; the encoder follows.` }));
+      } else if (t === "source") {
+        vals.input = inp(a.input ?? "", { placeholder: s.input || "https://stream.example/opt-out.mp3" });
+        put(params, field("Source", vals.input, { hint: s.local === false ? "This station has no local encoder." : "Same input type as now (URL, device…). The encoder restarts." }));
+      } else {
+        put(params, h("p", { class: "small muted" }, t === "onair" ? "A station prepared and taken off air (Stations page). Make sure there is room in the multiplex." : "Kept in the config, ready to be put back."));
+      }
+    };
+    type.addEventListener("change", () => { a = { type: type.value, station: station.value }; draw(); });
+    station.addEventListener("change", () => { a = { ...a, station: station.value }; draw(); });
+    row._get = () => {
+      const o = { type: type.value, station: station.value };
+      for (const [k, v] of Object.entries(vals)) o[k] = v.value;
+      return o;
+    };
+    put(row, h("div", { class: "grid-3 link-row" }, field("Action", type), field("Station", station),
+      h("div", { class: "field" }, h("label", null, " "), btn("Remove", { cls: "ghost sm", icon: "trash", onclick: () => row.remove() }))), params);
+    actions.appendChild(row);
+    draw();
+  };
+  (e.actions || []).forEach(addAction);
+  drawRepeat();
+  const body = h("div", { class: "stack" },
+    preset === "split" ? h("div", { class: "banner blue" }, icon("info"), h("div", { class: "grow" },
+      "A regional split puts a second station on air for a while. Set the regional version up first as its own station (Add station, with its own SId and feed) and take it off air on the Stations page. ",
+      "At the start this lowers the main station's bitrate to make room and puts the regional one on air; at the end both go back.")) : null,
+    h("div", { class: "grid-2" }, field("Name", name), h("div", { class: "field" }, h("label", null, "Repeat"), seg)),
+    dateField, daysField,
+    h("div", { class: "grid-2" }, field("Start", start), field("End (optional)", end, { hint: "With an end time, everything is put back as it was. Empty: the change stays." })),
+    enabled.el,
+    h("h3", null, "Actions"), actions,
+    h("div", null, btn("Add action", { cls: "ghost sm", icon: "plus", onclick: () => addAction({ type: "label", station: (st[0] || {}).id }) })));
+  const m = modal({ title: ev ? `Edit "${ev.name}"` : preset === "split" ? "New regional split" : "New scheduled event", body, wide: true,
+    foot: [btn("Cancel", { onclick: () => m.close() }), btn(ev ? "Save" : "Create", { cls: "primary", onclick: async () => {
+      const payload = { name: name.value, repeat, date: date.value, days: dayBoxes.map((b, i) => (b.box.checked ? i : null)).filter((x) => x !== null),
+        start: start.value, end: end.value, enabled: enabled.box.checked, actions: [...actions.children].map((r) => r._get()) };
+      try {
+        await api(ev ? "PUT" : "POST", ev ? `/api/schedule/${ev.id}` : "/api/schedule", payload);
+        m.close(); toast("Saved.", "ok"); route();
+      } catch (err) { /* toasted */ }
+    } })] });
+}
+
 function stationLinkCard(id, s, ro) {
   const el = h("div", { class: "stack" }, h("p", { class: "muted" }, "Loading…"));
   (async () => {
