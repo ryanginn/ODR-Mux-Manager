@@ -249,11 +249,19 @@ def overview():
            'cu_total': TOTAL_CU, 'cu_used': live.cu_used(), 'cu_draft': draft.cu_used(),
            'stations': [_station_public(s, u) for s in sts]}
     if is_viewer(u):
+        try:
+            pos = ws().cu_positions()
+        except Exception:
+            pos = {'live': {}}
         out['cu_segments'] = [{'id': s['id'], 'label': s['label'], 'shortlabel': s.get('shortlabel'), 'cu': s['cu'], 'kind': s['kind'],
-                               'codec': s['codec'], 'protection': s['protection'], 'bitrate': s['bitrate']}
+                               'codec': s['codec'], 'protection': s['protection'], 'bitrate': s['bitrate'],
+                               'start': pos['live'].get(s['subchannel_uid']),
+                               'pinned': s['subchannel'].get('startaddress')}
                               for s in live.stations()]
-        out['cu_segments_draft'] = [{'id': s['id'], 'label': s['label'], 'cu': s['cu'], 'kind': s['kind']}
+        out['cu_segments_draft'] = [{'id': s['id'], 'label': s['label'], 'cu': s['cu'], 'kind': s['kind'],
+                                     'start': (pos.get('draft') or {}).get(s['subchannel_uid'])}
                                     for s in draft.stations()]
+        out['cu_measured'] = pos.get('measured', False)
         out['draft'] = ws().draft_info()
         issues = checker.check(draft, check_fs=cfg().get('check_fs', True), manager_port=cfg().get('port'))
         out['issues'] = {k: sum(1 for i in issues if i['severity'] == k) for k in ('error', 'warning', 'info')}
@@ -953,7 +961,7 @@ def get_draft():
     if info['pending']:
         try:
             plan = ws().live_plan()
-            info['plan'] = {k: plan.get(k) for k in ('mux_changed', 'live', 'mode', 'changes', 'why')}
+            info['plan'] = {k: plan.get(k) for k in ('mux_changed', 'live', 'mode', 'changes', 'why', 'moves')}
             info['plan']['sup_changed'] = ws().live().texts()['sups'] != ws().draft().texts()['sups']
             info['plan']['reload'] = cfg().get('supervisor_reload') or 'update'
         except Exception as e:  # never let the preview break the page

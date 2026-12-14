@@ -1,4 +1,4 @@
-From 31d44b15d751d0727638447951f62174bf5d0b2b Mon Sep 17 00:00:00 2001
+From 9c89e7b80d9f9350319e6210f400d2e8249f8dbd Mon Sep 17 00:00:00 2001
 From: ODR Mux Manager <noreply@localhost>
 Date: Mon, 14 Dec 2026 16:07:25 +0000
 Subject: [PATCH] Live reconfiguration over the remote control
@@ -11,13 +11,45 @@ input (same URI, same kind of input) already exists keep it, so their
 sockets and buffers are not touched. The ensemble id, ECC, transmission
 mode and FIG scheduler still need a restart.
 ---
- src/DabMultiplexer.cpp | 215 +++++++++++++++++++++++++++++++++++++++++
- src/DabMultiplexer.h   |   9 ++
- src/input/Zmq.cpp      |  19 +++-
- 3 files changed, 242 insertions(+), 1 deletion(-)
+ src/ConfigParser.cpp   |  19 +++
+ src/DabMultiplexer.cpp | 345 ++++++++++++++++++++++++++++++++++++++++-
+ src/DabMultiplexer.h   |  12 ++
+ src/MuxElements.h      |   5 +
+ src/input/Zmq.cpp      |  19 ++-
+ 5 files changed, 394 insertions(+), 6 deletions(-)
 
+diff --git a/src/ConfigParser.cpp b/src/ConfigParser.cpp
+index b2e285b..da99122 100644
+--- a/src/ConfigParser.cpp
++++ b/src/ConfigParser.cpp
+@@ -1246,6 +1246,25 @@ static void setup_subchannel_from_ptree(shared_ptr<DabSubchannel>& subchan,
+ 
+     subchan->startAddress = 0;
+ 
++    // optional fixed position in the CIF: a CU number, or 'end'
++    const string startaddress = pt.get("startaddress", "");
++    if (startaddress == "end") {
++        subchan->fixedStartAddress = DabSubchannel::START_AT_END;
++    }
++    else if (not startaddress.empty()) {
++        int sa = -1;
++        try {
++            sa = std::stoi(startaddress);
++        }
++        catch (const std::exception&) {
++        }
++        if (sa < 0 or sa > 863) {
++            throw runtime_error("Subchannel with uid " + subchanuid +
++                    ": startaddress must be 0 to 863 or 'end'");
++        }
++        subchan->fixedStartAddress = sa;
++    }
++
+     dabProtection* protection = &subchan->protection;
+     if (type == "audio") {
+         protection->form = UEP;
 diff --git a/src/DabMultiplexer.cpp b/src/DabMultiplexer.cpp
-index 1d580ec..295d29d 100644
+index 1d580ec..2960ce2 100644
 --- a/src/DabMultiplexer.cpp
 +++ b/src/DabMultiplexer.cpp
 @@ -25,6 +25,8 @@
@@ -29,15 +61,156 @@ index 1d580ec..295d29d 100644
  #include <memory>
  #include <boost/property_tree/info_parser.hpp>
  #include <boost/property_tree/json_parser.hpp>
-@@ -150,6 +152,7 @@ DabMultiplexer::DabMultiplexer(DabMultiplexerConfig& config, ClockTAI& clock_tai
+@@ -38,6 +40,119 @@
+ 
+ using namespace std;
+ 
++static constexpr int CIF_CU = 864;
++
++// The UEP table entry of an MPEG subchannel, or EEP when its bitrate has none
++// (EN 300 401 Clause 6.2.1). Sizes in CU depend on it.
++static void fix_protection(DabSubchannel& sub)
++{
++    dabProtection* protection = &sub.protection;
++    if (protection->form == UEP) {
++        protection->form = EEP;
++        for (int i = 0; i < 64; i++) {
++            if (sub.bitrate == BitRateTable[i] and
++                    protection->level == ProtectionLevelTable[i]) {
++                protection->form = UEP;
++                protection->uep.tableIndex = i;
++            }
++        }
++    }
++}
++
++// Give every subchannel its start address in the CIF.
++//  1. subchannels with a 'startaddress' go there ('end': flush with CU 864)
++//  2. with 'previous' (a live reconfiguration), subchannels that existed keep
++//     their address when it still fits, so changing one station does not move
++//     the others
++//  3. the rest take the lowest free gap, in list order
++// Without fixed or previous addresses this packs them one after the other, as
++// before. The list is then sorted by address.
++static void place_subchannels(vec_sp_subchannel& subs, const vec_sp_subchannel* previous)
++{
++    std::vector<std::pair<int, int> > used; // [start, end)
++    std::set<const DabSubchannel*> placed;
++
++    auto fits = [&](int start, int size) {
++        if (start < 0 or start + size > CIF_CU) {
++            return false;
++        }
++        for (const auto& u : used) {
++            if (start < u.second and u.first < start + size) {
++                return false;
++            }
++        }
++        return true;
++    };
++    auto place = [&](DabSubchannel* sub, int start) {
++        sub->startAddress = start;
++        used.emplace_back(start, start + sub->getSizeCu());
++        placed.insert(sub);
++    };
++
++    for (auto& sub : subs) {
++        if (sub->fixedStartAddress >= 0) {
++            if (not fits(sub->fixedStartAddress, sub->getSizeCu())) {
++                throw std::runtime_error("subchannel " + sub->uid + " at startaddress " +
++                        std::to_string(sub->fixedStartAddress) + " (" +
++                        std::to_string(sub->getSizeCu()) +
++                        " CU) overlaps another one or passes CU 864");
++            }
++            place(sub.get(), sub->fixedStartAddress);
++        }
++    }
++
++    for (auto& sub : subs) {
++        if (sub->fixedStartAddress == DabSubchannel::START_AT_END) {
++            const int size = sub->getSizeCu();
++            int start = CIF_CU - size;
++            while (start >= 0 and not fits(start, size)) {
++                start--;
++            }
++            if (start < 0) {
++                throw std::runtime_error("no room at the end for subchannel " + sub->uid);
++            }
++            place(sub.get(), start);
++        }
++    }
++
++    if (previous) {
++        for (auto& sub : subs) {
++            if (placed.count(sub.get())) {
++                continue;
++            }
++            for (const auto& old : *previous) {
++                if (old->uid == sub->uid) {
++                    if (fits(old->startAddress, sub->getSizeCu())) {
++                        place(sub.get(), old->startAddress);
++                    }
++                    break;
++                }
++            }
++        }
++    }
++
++    for (auto& sub : subs) {
++        if (placed.count(sub.get())) {
++            continue;
++        }
++        const int size = sub->getSizeCu();
++        int start = 0;
++        while (start + size <= CIF_CU and not fits(start, size)) {
++            start++;
++        }
++        if (start + size > CIF_CU) {
++            throw std::runtime_error("no room for subchannel " + sub->uid + " (" +
++                    std::to_string(size) + " CU)");
++        }
++        place(sub.get(), start);
++    }
++
++    std::stable_sort(subs.begin(), subs.end(),
++            [](const std::shared_ptr<DabSubchannel>& a, const std::shared_ptr<DabSubchannel>& b) {
++                return a->startAddress < b->startAddress;
++            });
++}
++
+ uint64_t MuxTime::init(uint32_t tist_at_fct0_ms, double tist_offset)
+ {
+     // Things we must guarantee, up to granularity of 24ms:
+@@ -150,6 +265,8 @@ DabMultiplexer::DabMultiplexer(DabMultiplexerConfig& config, ClockTAI& clock_tai
      RC_ADD_PARAMETER(frames, "Show number of frames generated [read-only]");
      RC_ADD_PARAMETER(tist_offset, "Configured tist-offset");
      RC_ADD_PARAMETER(reload_linking, "Write 1 to this parameter to trigger a reload of the linkage sets, frequency info and other-services from the config [write-only]");
 +    RC_ADD_PARAMETER(reconfigure, "Write 1 to load the whole config file again and switch to it without a restart. Read it for the result of the last one.");
++    RC_ADD_PARAMETER(layout, "Read-only: where each subchannel is in the CIF, as uid:start:size in CU.");
      RC_ADD_PARAMETER(fic_repetition_correction, "In highly loaded ensembles, nominal repetition rates cannot be respected. Increase this correction factor to allow longer deadlines.");
  }
  
-@@ -553,6 +556,8 @@ size_t DabMultiplexer::fig_carousel_write_fibs(uint8_t* buf, uint64_t current_fr
+@@ -208,13 +325,15 @@ void DabMultiplexer::prepare(bool require_tai_clock)
+         throw MuxInitException();
+     }
+ 
+-    const auto last_subchannel = *(ensemble->subchannels.end() - 1);
+-
+-    if (last_subchannel->startAddress + last_subchannel->getSizeCu() > 864) {
+-        etiLog.log(error, "Total size in CU exceeds 864");
++    try {
++        place_subchannels(ensemble->subchannels, nullptr);
++    }
++    catch (const std::exception& e) {
++        etiLog.log(error, "Subchannels do not fit: %s", e.what());
+         printSubchannels(ensemble->subchannels);
+         throw MuxInitException();
+     }
++    update_layout();
+ 
+     const uint32_t tist_at_fct0_ms = m_config.pt.get<double>("general.tist_at_fct0", 0);
+     currentFrame = m_time.init(tist_at_fct0_ms, m_config.pt.get<double>("general.tist_offset", 0.0));
+@@ -553,6 +672,8 @@ size_t DabMultiplexer::fig_carousel_write_fibs(uint8_t* buf, uint64_t current_fr
  /*  Each call creates one ETI frame */
  void DabMultiplexer::mux_frame(std::vector<std::shared_ptr<DabOutput> >& outputs)
  {
@@ -46,7 +219,16 @@ index 1d580ec..295d29d 100644
      unsigned char etiFrame[6144];
      unsigned short index = 0;
  
-@@ -958,6 +963,16 @@ void DabMultiplexer::set_parameter(const std::string& parameter,
+@@ -945,7 +1066,7 @@ void DabMultiplexer::print_info()
+ void DabMultiplexer::set_parameter(const std::string& parameter,
+                const std::string& value)
+ {
+-    if (parameter == "frames") {
++    if (parameter == "frames" or parameter == "layout") {
+         stringstream ss;
+         ss << "Parameter '" << parameter <<
+             "' of " << get_rc_name() <<
+@@ -958,6 +1079,16 @@ void DabMultiplexer::set_parameter(const std::string& parameter,
      else if (parameter == "reload_linking") {
          reload_linking();
      }
@@ -63,7 +245,24 @@ index 1d580ec..295d29d 100644
      else if (parameter == "fic_repetition_correction") {
          try {
              if (m_fig_carousel_classic)
-@@ -992,6 +1007,10 @@ const std::string DabMultiplexer::get_parameter(const std::string& parameter) co
+@@ -977,6 +1108,16 @@ void DabMultiplexer::set_parameter(const std::string& parameter,
+     }
+ }
+ 
++void DabMultiplexer::update_layout()
++{
++    std::stringstream ss;
++    for (const auto& sub : ensemble->subchannels) {
++        ss << (ss.tellp() > 0 ? " " : "") << sub->uid << ":" << sub->startAddress << ":" << sub->getSizeCu();
++    }
++    std::lock_guard<std::mutex> lock(m_reconfigure_mutex);
++    m_layout = ss.str();
++}
++
+ /* Getting a parameter always returns a string. */
+ const std::string DabMultiplexer::get_parameter(const std::string& parameter) const
+ {
+@@ -992,6 +1133,14 @@ const std::string DabMultiplexer::get_parameter(const std::string& parameter) co
              "' is not write-only in controllable " << get_rc_name();
          throw ParameterError(ss.str());
      }
@@ -71,10 +270,14 @@ index 1d580ec..295d29d 100644
 +        std::lock_guard<std::mutex> lock(m_reconfigure_mutex);
 +        ss << m_reconfigure_status;
 +    }
++    else if (parameter == "layout") {
++        std::lock_guard<std::mutex> lock(m_reconfigure_mutex);
++        ss << m_layout;
++    }
      else if (parameter == "fic_repetition_correction") {
          if (m_fig_carousel_classic) {
              ss << m_fig_carousel_classic->get_rate_correction();
-@@ -1025,3 +1044,199 @@ const json::map_t DabMultiplexer::get_all_values() const
+@@ -1025,3 +1174,189 @@ const json::map_t DabMultiplexer::get_all_values() const
      return map;
  }
  
@@ -132,13 +335,12 @@ index 1d580ec..295d29d 100644
 +            throw std::runtime_error("linkage set definition error");
 +        }
 +
-+        unsigned total_cu = 0;
-+        for (const auto& sub : ensemble->subchannels) {
-+            total_cu += sub->getSizeCu();
++        // sizes in CU need the UEP table entry; then find everyone a place,
++        // keeping the address of the subchannels that stay
++        for (auto& sub : ensemble->subchannels) {
++            fix_protection(*sub);
 +        }
-+        if (total_cu > 864) {
-+            throw std::runtime_error("total size " + std::to_string(total_cu) + " CU exceeds 864");
-+        }
++        place_subchannels(ensemble->subchannels, &old_ensemble->subchannels);
 +    }
 +    catch (const std::exception& e) {
 +        ensemble = old_ensemble;
@@ -191,13 +393,7 @@ index 1d580ec..295d29d 100644
 +                ++subchannel) {
 +            auto& sub = *subchannel;
 +            dabProtection* protection = &sub->protection;
-+            if (subchannel == ensemble->subchannels.begin()) {
-+                sub->startAddress = 0;
-+            }
-+            else {
-+                sub->startAddress = (*(subchannel - 1))->startAddress +
-+                    (*(subchannel - 1))->getSizeCu();
-+            }
++            // start addresses were given out in step 1
 +
 +            if (std::find(to_open.begin(), to_open.end(), sub) != to_open.end()) {
 +                sub->input->open(sub->inputUri);
@@ -227,10 +423,6 @@ index 1d580ec..295d29d 100644
 +            }
 +        }
 +
-+        const auto last = *(ensemble->subchannels.end() - 1);
-+        if (last->startAddress + last->getSizeCu() > 864) {
-+            throw std::runtime_error("total size in CU exceeds 864");
-+        }
 +    }
 +    catch (const std::exception& e) {
 +        // inputs may already be closed: the safe way out is the normal start with the new file
@@ -271,11 +463,12 @@ index 1d580ec..295d29d 100644
 +
 +    etiLog.level(info) << "Reconfigured: " << ensemble->services.size() << " services, " <<
 +        ensemble->subchannels.size() << " subchannels";
++    update_layout();
 +    set_status("ok");
 +    printEnsemble(ensemble);
 +}
 diff --git a/src/DabMultiplexer.h b/src/DabMultiplexer.h
-index 63e7edf..7108be9 100644
+index 63e7edf..3ee6e14 100644
 --- a/src/DabMultiplexer.h
 +++ b/src/DabMultiplexer.h
 @@ -43,6 +43,8 @@
@@ -287,7 +480,7 @@ index 63e7edf..7108be9 100644
  
  constexpr uint32_t ETI_FSYNC1 = 0x49C5F8;
  
-@@ -117,6 +119,13 @@ class DabMultiplexer : public RemoteControllable {
+@@ -117,6 +119,16 @@ class DabMultiplexer : public RemoteControllable {
  
          void reload_linking();
  
@@ -297,10 +490,29 @@ index 63e7edf..7108be9 100644
 +        std::atomic<bool> m_reconfigure_requested = false;
 +        mutable std::mutex m_reconfigure_mutex;
 +        std::string m_reconfigure_status = "none";
++        // "uid:start:size ..." of the subchannels on air, for "get mux layout"
++        std::string m_layout;
++        void update_layout();
 +
          DabMultiplexerConfig& m_config;
  
          MuxTime m_time;
+diff --git a/src/MuxElements.h b/src/MuxElements.h
+index 12d2848..d6cb20f 100644
+--- a/src/MuxElements.h
++++ b/src/MuxElements.h
+@@ -502,6 +502,11 @@ public:
+     uint16_t startAddress = 0;
+     uint16_t bitrate = 0;
+     struct dabProtection protection;
++
++    // 'startaddress' from the config: a CU, or one of these
++    static constexpr int START_FLOATING = -1;
++    static constexpr int START_AT_END = -2;
++    int fixedStartAddress = START_FLOATING;
+ };
+ 
+ /* For FIG 0/13 (EN 300 401 Clause 6.3.6) */
 diff --git a/src/input/Zmq.cpp b/src/input/Zmq.cpp
 index 2997c53..7cb72eb 100644
 --- a/src/input/Zmq.cpp

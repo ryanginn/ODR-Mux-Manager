@@ -572,6 +572,7 @@ details summary { cursor: pointer; padding: 6px 0; }
 .cubar .seg:last-of-type { border-right-width: 0; }
 .cubar .seg.free { background: none; flex: 1 1 auto; min-width: 0; border-right: 0; }
 .cubar .seg.free:hover { background: color-mix(in srgb, var(--border-strong) 35%, transparent); filter: none; }
+.cubar .seg.free.gap { flex: none; }
 .cubar .seg-label { display: none; }
 .cu-tip { position: absolute; bottom: calc(100% + 8px); left: 0; transform: translateX(-50%); display: flex; align-items: center; gap: 8px;
   white-space: nowrap; padding: 6px 12px; border-radius: 10px; font-size: 13px; background: var(--card-2); color: var(--text);

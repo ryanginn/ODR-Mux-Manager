@@ -721,19 +721,32 @@ function cuBar(total, segs, draftUsed, opts = {}) {
   };
   bar.addEventListener("mouseleave", () => tip.classList.remove("on"));
   const sep = () => h("span", { class: "cu-tip-sep" });
+  // with known CU positions (patched odr-dabmux), segments sit at their start address and gaps show
+  const positioned = segs.length > 0 && segs.every((s) => s.start != null);
+  if (positioned) segs = [...segs].sort((a, b) => a.start - b.start);
+  let cursor = 0;
+  const gap = (from, to) => {
+    const g = h("i", { class: "seg free gap" });
+    g.style.width = (100 * (to - from) / total) + "%";
+    g.addEventListener("mousemove", (ev) => showTip(ev, [h("span", { class: "cu-tip-k" }, "Free:"), h("span", { class: "cu-tip-cu" }, `${to - from} CU`), sep(), h("span", { class: "mono" }, `CU ${from}–${to - 1}`)]));
+    bar.appendChild(g);
+  };
   for (const s of segs) {
+    if (positioned && s.start > cursor) gap(cursor, s.start);
+    if (positioned) cursor = s.start + s.cu;
     const data = s.kind !== "audio";
     const seg = h("i", { class: "seg" + (data ? " data" : "") });
     seg.style.width = (100 * s.cu / total) + "%";
     seg.style.setProperty("--c", colours[s.id]);
     const sid = String(s.id || "").startsWith("sub:") ? "" : s.id;
     const parts = () => [h("span", { class: "cu-tip-k" }, s.kind === "data" ? "Data:" : "Service:"), h("b", null, s.label || "Unnamed"), sep(),
-      h("span", { class: "cu-tip-cu" }, `${s.cu} CU`), sep(), h("span", { class: "cu-tip-k" }, "SID:"), h("span", { class: "mono" }, sid ? "0x" + sid : "")];
+      h("span", { class: "cu-tip-cu" }, `${s.cu} CU`), sep(), h("span", { class: "cu-tip-k" }, "SID:"), h("span", { class: "mono" }, sid ? "0x" + sid : ""),
+      ...(positioned ? [sep(), h("span", { class: "mono" }, `CU ${s.start}–${s.start + s.cu - 1}`), s.pinned ? h("span", { class: "cu-tip-k" }, s.pinned === "end" ? " (fixed at the end)" : " (fixed)") : null] : [])];
     seg.addEventListener("mousemove", (ev) => showTip(ev, parts()));
     if (opts.big && s.cu / total > 0.045) seg.appendChild(h("span", { class: "seg-label" }, s.shortlabel || s.label || ""));
     bar.appendChild(seg);
   }
-  if (draftUsed != null && draftUsed !== used) {
+  if (!positioned && draftUsed != null && draftUsed !== used) {
     const diff = draftUsed - used;
     const seg = h("i", { class: "seg pending" + (diff < 0 ? " neg" : "") });
     seg.style.width = (100 * Math.abs(diff) / total) + "%";
@@ -741,20 +754,22 @@ function cuBar(total, segs, draftUsed, opts = {}) {
     seg.addEventListener("mousemove", (ev) => showTip(ev, [h("span", { class: "cu-tip-k" }, "Unapplied:"), h("b", null, `${diff > 0 ? "+" : ""}${diff} CU`)]));
     bar.appendChild(seg);
   }
-  if (used < total) {
+  if (positioned ? cursor < total : used < total) {
     // free capacity: takes the rest of the bar, and gives way when tiny segments need their minimum width
     const free = h("i", { class: "seg free" });
-    free.addEventListener("mousemove", (ev) => showTip(ev, [h("span", { class: "cu-tip-k" }, "Free:"), h("span", { class: "cu-tip-cu" }, `${total - used} CU`)]));
+    const n = positioned ? total - cursor : total - used;
+    free.addEventListener("mousemove", (ev) => showTip(ev, [h("span", { class: "cu-tip-k" }, "Free:"), h("span", { class: "cu-tip-cu" }, `${n} CU`),
+      ...(positioned ? [sep(), h("span", { class: "mono" }, `CU ${cursor}–${total - 1}`)] : [])]));
     bar.appendChild(free);
   }
   const over = Math.max(used, draftUsed || 0) > total;
   return h("div", { class: "cu-wrap" + (over ? " over" : "") },
-    h("div", { class: "row" }, icon("activity"), h("b", null, "Capacity (CU)"), h("span", { class: "spacer" }),
+    h("div", { class: "row" }, icon("activity"), h("b", null, opts.title || "Capacity (CU)"), h("span", { class: "spacer" }),
       draftUsed != null && draftUsed !== used ? h("span", { class: "chip amber" }, `${draftUsed} after apply`) : null,
       h("span", { class: "cu-num" }, h("b", null, used), ` / ${total}`)),
     track,
     h("div", { class: "row small muted" }, h("span", { class: "lg-key solid" }), "Station", h("span", { class: "lg-key data" }), "Data service",
-      h("span", { class: "lg-key pending" }), "Unapplied", h("span", { class: "spacer" }), `${total - used} CU free`));
+      positioned ? null : h("span", { class: "lg-key pending" }), positioned ? null : "Unapplied", h("span", { class: "spacer" }), `${total - used} CU free`));
 }
 
 function dbToPct(db) { if (db == null) return 0; return Math.max(0, Math.min(100, (db + 60) / 60 * 100)); }
@@ -813,7 +828,10 @@ async function pageMonitor(root, parts) {
       h("div", { class: "page-head" }, h("div", null, h("h1", null, e.label || "Multiplex"),
         h("p", null, [e.id ? `EId ${e.id}` : null, e.ecc ? `ECC ${e.ecc}` : null, `${ov.stations.length} station${ov.stations.length === 1 ? "" : "s"}`].filter(Boolean).join(" · "))),
         h("span", { class: "spacer" }), st),
-      isViewer() && ov.cu_segments ? h("div", { class: "card card-pad" }, cuBar(ov.cu_total, ov.cu_segments, ov.cu_draft, { big: true })) : null);
+      isViewer() && ov.cu_segments ? h("div", { class: "card card-pad stack" }, cuBar(ov.cu_total, ov.cu_segments, ov.cu_draft, { big: true }),
+        ov.draft && ov.draft.pending && ov.cu_segments_draft.length && ov.cu_segments_draft.every((x) => x.start != null)
+          && JSON.stringify(ov.cu_segments_draft.map((x) => [x.id, x.start, x.cu])) !== JSON.stringify(ov.cu_segments.map((x) => [x.id, x.start, x.cu]))
+          ? cuBar(ov.cu_total, ov.cu_segments_draft, null, { title: "After apply" }) : null) : null);
   };
 
   const problems = (s) => ((snap.stations[s.id] || {}).alerts || []);
@@ -1042,6 +1060,19 @@ function inputOptions() {
 
 function codecOptions() { return [["hev2", "DAB+ HE-AAC v2"], ["he", "DAB+ HE-AAC"], ["aaclc", "DAB+ AAC-LC"], ["auto", "DAB+ (encoder picks by bitrate)"], ["mp2", "DAB (MP2)"]]; }
 
+// Fixed CU position of a subchannel ("startaddress", patched odr-dabmux only)
+function cuPositionField(sc, ro) {
+  const cur = String(sc.startaddress ?? "").replace(/"/g, "");
+  const mode = sel(cur === "" ? "auto" : cur === "end" ? "end" : "fixed",
+    [["auto", "Automatic (first free space)"], ["end", "At the end of the mux"], ["fixed", "Fixed start CU…"]], { disabled: ro });
+  const at = inp(cur !== "end" ? cur : "", { type: "number", min: 0, max: 863, placeholder: "e.g. 800", disabled: ro });
+  const atField = field("Start CU", at, { hint: "0 to 863." });
+  const sync = () => atField.classList.toggle("hidden", mode.value !== "fixed");
+  mode.addEventListener("change", sync); sync();
+  return { el: h("div", { class: "grid-2" }, field("CU position", mode, { hint: "Fixed positions stay put when other subchannels are added or removed. Needs the odr-dabmux built by the manager (Settings → odr-dabmux); a stock one ignores it." }), atField),
+    value: () => (mode.value === "auto" ? "" : mode.value === "end" ? "end" : at.value) };
+}
+
 function protectionPicker(type, bitrate, profile, level, onchange) {
   const uep = (S.ref && S.ref.uep) || [];
   const wrap = h("div", { class: "grid-3" });
@@ -1180,14 +1211,15 @@ async function stationDetail(root, id, tab) {
     const typeField = typeSel
       ? field("Type", typeSel, { hint: "External feed: must match what the remote encoder sends (DAB+ or MP2)." })
       : field("Type", h("input", { type: "text", value: `${type} (${type === "audio" ? "MP2" : type === "dabplus" ? "DAB+" : type})`, disabled: true }), { hint: "Change the codec under Encoder & feed." });
+    const cupos = cuPositionField(sc, ro);
     put(body, h("div", { class: "card card-pad stack" },
       h("div", { class: "grid-3" }, typeField,
         field("Bitrate (kbps)", bitrate), field("Subchannel id", scid)),
-      prot.el,
+      prot.el, cupos.el,
       h("h3", null, "Input"), h("div", { class: "grid-2" }, field("Protocol", proto), field("URI", uri, { hint: "tcp://0.0.0.0:PORT for EDI, a file path for packet data." })),
       h("div", { class: "grid-3" }, field("Buffer management", bm), field("Buffer (frames)", buf), field("Prebuffering (frames)", pre)),
       footer(() => save({ subchannel: { ...(typeSel ? { type: typeSel.value } : {}), bitrate: bitrate.value, "protection-profile": prot.prof.value, protection: prot.lvl.value, id: scid.value, inputproto: proto.value, inputuri: uri.value,
-        "buffer-management": bm.value, buffer: buf.value, prebuffering: pre.value } }))));
+        startaddress: cupos.value(), "buffer-management": bm.value, buffer: buf.value, prebuffering: pre.value } }))));
   }
   if (tab === "encoder") encoderTab(body, s, save, ro);
   if (tab === "pad") padTab(body, s, save, ro);
@@ -1548,6 +1580,7 @@ async function dataEditor(s) {
   const datOut = h("div");   // .dat check results; must exist before `body` below uses it
   const c = (s && s.component) || {};
   const sc = (s && s.subchannel) || {};
+  const cupos = cuPositionField(sc, ro);
   const svc = (s && s.service) || {};
   const ua = [].concat((c["user-applications"] || {}).userapp || []);
   const guess = ua.includes("spi") ? "spi" : ua.includes("journaline") ? "journaline" : String(c.figtype || "").toLowerCase() === "0x4" ? "tpeg" : ua.includes("website") ? "website" : ua.includes("slideshow") ? "slideshow" : (s ? "custom" : "spi");
@@ -1572,7 +1605,7 @@ async function dataEditor(s) {
   const body = h("div", { class: "stack" }, hint, field("Kind", preset),
     h("div", { class: "grid-3" }, field("Label", label, { max: 16 }), field("Short label", short, { max: 8 }), field("Service id", sid, { hint: "8 hex digits for data services." })),
     field(".dat file written by the generator", h("div", { class: "row" }, file, isAdmin() && !ro ? pick : null)),
-    h("div", { class: "grid-2" }, field("Bitrate (kbps)", bitrate), field("Subchannel type", subtype)), prot.el,
+    h("div", { class: "grid-2" }, field("Bitrate (kbps)", bitrate), field("Subchannel type", subtype)), prot.el, cupos.el,
     h("div", { class: "grid-3" }, field("Packet address", addr, { hint: "Must match the generator." }), field("DSCTy (component type)", dscty, { hint: "60 = MOT, 5 = TDC. Blank = preset." }), h("div", { class: "field" }, h("label", null, " "), dg.el)),
     field("User applications (FIG 0/13)", uap.el), field("figtype (only for apps without a name, e.g. TPEG 0x4)", fig), attachField, datOut);
   const foot = [btn("Close", { onclick: () => m.close() })];
@@ -1605,13 +1638,13 @@ async function dataEditor(s) {
   if (!ro) foot.push(btn(s ? "Save" : "Add", { cls: "primary", onclick: async () => {
     try {
       if (s) await api("PUT", `/api/data-services/${encodeURIComponent(s.id)}`, { service: { label: label.value, shortlabel: short.value, id: sid.value },
-        subchannel: { inputuri: file.value, bitrate: bitrate.value, type: subtype.value, "protection-profile": prot.prof.value, protection: prot.lvl.value },
+        subchannel: { inputuri: file.value, bitrate: bitrate.value, type: subtype.value, "protection-profile": prot.prof.value, protection: prot.lvl.value, startaddress: cupos.value() },
         component: { address: addr.value, datagroup: dg.box.checked ? "true" : "false", type: dscty.value, user_apps: uap.value(), figtype: uap.value().length ? "" : fig.value },
         attached: attachedValue() });
       else await api("POST", "/api/data-services", { preset: preset.value, label: label.value, shortlabel: short.value, sid: sid.value, inputuri: file.value, bitrate: parseInt(bitrate.value),
         subtype: subtype.value, profile: prot.prof.value, protection: parseInt(prot.lvl.value), address: addr.value, datagroup: dg.box.checked, type: dscty.value === "" ? undefined : parseInt(dscty.value),
         userapps: preset.value === "custom" || uap.value().length ? uap.value() : undefined, figtype: fig.value || undefined,
-        attached: attachedValue() });
+        startaddress: cupos.value() || undefined, attached: attachedValue() });
       toast("Saved to the draft.", "ok"); m.close(); pokeStatus(); route();
     } catch (e) { /* toasted */ }
   } }));
@@ -2095,7 +2128,7 @@ async function pageChanges(root) {
         isEditor() ? btn("Discard", { cls: "ghost danger", icon: "trash", onclick: async () => { if (await confirmDialog("Throw away all unapplied changes?", { danger: true, okText: "Discard" })) { await api("POST", "/api/draft/discard", {}); pokeStatus(); route(); } } }) : null,
         isEditor() ? btn("Apply now", { cls: "primary", icon: "zap", onclick: () => applyDialog(d.plan || {}, apply) }) : null),
       d.plan && d.plan.mux_changed ? (d.plan.live
-        ? h("div", { class: "banner green" }, icon("zap"), h("div", { class: "grow" }, h("b", null, "Goes on air live: odr-dabmux is not restarted. "), d.plan.mode === "reconfigure" ? "The patched odr-dabmux switches to the new configuration between frames; stations that are not changed keep playing." : (d.plan.changes || []).join("; ")))
+        ? h("div", { class: "banner green" }, icon("zap"), h("div", { class: "grow" }, h("b", null, "Goes on air live: odr-dabmux is not restarted. "), d.plan.mode === "reconfigure" ? "The patched odr-dabmux switches to the new configuration between frames; stations that are not changed keep playing" + ((d.plan.changes || []).length > 1 ? "; " + d.plan.changes.slice(1).join("; ") : "") + "." : (d.plan.changes || []).join("; ")))
         : h("div", { class: "banner amber" }, icon("alert"), h("div", { class: "grow" }, h("b", null, "odr-dabmux restarts on Apply"), d.plan.why ? ` (${d.plan.why}).` : ".", " Labels, PTY and linking changes on their own go on air without a restart."))) : null,
       h("ul", { class: "small" }, d.log.map((l) => h("li", null, `${fmtDate(l.ts)} · ${l.user}: ${l.summary}`))),
       fsOps.length ? h("div", { class: "banner amber" }, icon("folder"), h("div", { class: "grow" }, h("b", null, "Folder changes: "), h("ul", null, fsOps.map((o) => h("li", { class: "mono small" },

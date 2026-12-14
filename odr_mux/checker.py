@@ -35,6 +35,15 @@ def check(project: Project, check_fs: bool = False, manager_port: int | None = N
                           f'({used - cumod.TOTAL_CU} CU over). odr-dabmux will refuse to start.'))
     elif cumod.TOTAL_CU - used <= cu_warn_free:
         out.append(_issue('info', 'cu-full', f'{cumod.TOTAL_CU - used} CU free of {cumod.TOTAL_CU}.'))
+    if used <= cumod.TOTAL_CU and any(sc.get('startaddress') is not None for sc in project.subchannels()):
+        try:
+            project.cu_layout()
+        except ValueError as e:
+            out.append(_issue('error', 'cu-position', f'Fixed CU positions: {e}. odr-dabmux will refuse to start.'))
+        else:
+            out.append(_issue('info', 'cu-position', 'Some subchannels have a fixed CU position (startaddress). '
+                              'Only an odr-dabmux built by the manager (Settings → odr-dabmux) uses it; '
+                              'a stock one ignores it and packs everything from CU 0.'))
 
     # ---------------------------------------------------------------- ensemble
     ens = project.sec('ensemble')
