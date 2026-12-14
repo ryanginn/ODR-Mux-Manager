@@ -1334,3 +1334,66 @@ def request_update():
         f.write(action + '\n')
     audit('update.' + action)
     return jsonify(ok=True)
+
+
+# ===================================================================== patched odr-dabmux
+DABMUX_STATUS = '/var/lib/odr-mux-manager-update/dabmux.json'
+
+
+def _rc_features():
+    """What the running odr-dabmux can do live (None when it cannot be reached)."""
+    from ..livectl import RCError, RemoteControl
+    try:
+        rc = RemoteControl.from_project(ws().live(), cfg())
+        if rc is None:
+            return {'reachable': False, 'why': 'no remotecontrol section in the mux config'}
+        f = rc.features()
+        f.pop('modules', None)
+        f['reachable'] = True
+        return f
+    except (RCError, OSError, RuntimeError) as e:
+        return {'reachable': False, 'why': str(e)}
+
+
+@bp.get('/api/dabmux')
+@require('admin')
+def dabmux_status():
+    st = None
+    raw = _read(DABMUX_STATUS)
+    if raw:
+        try:
+            st = json.loads(raw)
+        except ValueError:
+            st = None
+    pending = (_read(os.path.join(cfg()['state_dir'], 'update-request')) or '').strip()
+    return jsonify(status=st, pending=pending.startswith('dabmux-') and pending, running=_rc_features() if ws().configured else None,
+                   log=(_read('/var/lib/odr-mux-manager-update/dabmux-build.log', 1 << 20) or '')[-6000:])
+
+
+@bp.post('/api/dabmux')
+@require('admin')
+def dabmux_request():
+    action = json_body().get('action')
+    if action not in ('status', 'build', 'latest', 'rollback'):
+        raise ApiError('action must be status, build, latest or rollback.')
+    if not os.path.exists('/usr/local/sbin/odr-mux-manager-dabmux'):
+        raise ApiError('The odr-dabmux builder is not installed: run the installer again (sudo ./install.sh).', 409)
+    path = os.path.join(cfg()['state_dir'], 'update-request')
+    if os.path.exists(path):
+        raise ApiError('Another update or build is waiting to run.', 409)
+    with open(path, 'w') as f:
+        f.write('dabmux-' + action + '\n')
+    audit('dabmux.' + action)
+    return jsonify(ok=True)
+
+
+@bp.post('/api/dabmux/restart')
+@require('admin')
+def dabmux_restart():
+    _need_project()
+    try:
+        log = ws().restart_dabmux()
+    except Exception as e:
+        raise ApiError(f'Restart failed: {e}')
+    audit('dabmux.restart')
+    return jsonify(ok=True, log=log)

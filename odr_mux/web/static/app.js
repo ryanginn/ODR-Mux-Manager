@@ -2061,6 +2061,7 @@ async function pageSettings(root) {
         h("dt", null, "odr-dabmux"), h("dd", null, caps.dabmux ? caps.dabmux.version : "not found"), h("dt", null, "ffmpeg"), h("dd", null, caps.ffmpeg ? `found${caps.ffmpeg.libx264 ? " · libx264" : ""}${caps.ffmpeg.he_aac ? " · libfdk_aac" : ""}` : "not found")),
       h("div", { class: "grid-2" }, tools.map(([t, i]) => field(`${t} path`, i)))),
     updatesCard(),
+    dabmuxCard(),
     h("div", { class: "row mt" }, h("span", { class: "spacer" }), btn("Save settings", { cls: "primary", onclick: async () => {
       try {
         await api("PUT", "/api/settings", { supervisor_socket: sock.value, supervisorctl: ctl.value, supervisor_conf: sconf.value, dabmux_restart: restart.value || "auto", run_commands: run.box.checked,
@@ -2075,6 +2076,48 @@ async function pageSettings(root) {
 }
 
 /* ============================== updates ============================== */
+
+/* patched odr-dabmux: build with the installed options, activate, roll back */
+function dabmuxCard() {
+  const body = h("div", { class: "stack" });
+  const card = h("div", { class: "card card-pad stack mt" }, h("h3", null, "odr-dabmux"), body);
+  let timer = null;
+  const load = async () => {
+    let d;
+    try { d = await api("GET", "/api/dabmux", undefined, { quiet: true }); } catch (e) { clear(body).appendChild(h("p", { class: "muted" }, "Not available.")); return; }
+    const st = d.status || {}, inst = st.installed || {}, run = d.running || {};
+    const busy = !!d.pending || st.state === "running";
+    const req = async (action, confirmText) => {
+      if (confirmText && !(await confirmDialog(confirmText, { okText: "Go ahead" }))) return;
+      try { await api("POST", "/api/dabmux", { action }); toast("Started. This takes a few minutes; this card shows progress.", "ok"); load(); } catch (e) { /* toasted */ }
+    };
+    const newer = inst.latest && inst.version && inst.latest !== inst.version.replace(/-.*/, "") ? inst.latest : null;
+    put(clear(body),
+      h("p", { class: "small muted" }, "The manager can build odr-dabmux with a small patch that lets it load a changed config while it runs: stations can be added, removed, switched off and on, or change bitrate without restarting the multiplexer. It is built from the official source with the same options as your current odr-dabmux, tested with your mux config, and only used from the next start of the multiplexer. Your original program is kept, and Roll back returns to it."),
+      h("dl", { class: "kv" },
+        h("dt", null, "Installed"), h("dd", { class: "mono" }, inst.path ? `${inst.version || "?"} · ${inst.path}` : (st.message || "unknown — press Check")),
+        h("dt", null, "Patched build"), h("dd", null, inst.patched ? h("span", { class: "chip green" }, inst.patched) : "no"),
+        h("dt", null, "Build options"), h("dd", { class: "mono small" }, inst.flags_source ? `${inst.flags || "(defaults)"} — ${inst.flags_source === "detected" ? "worked out from the program" : "from " + inst.flags_source.replace(/^config\.log:/, "")}` : "—"),
+        h("dt", null, "Running multiplexer"), h("dd", null, !run.reachable ? h("span", { class: "muted" }, run.why || "not reachable") :
+          run.reconfigure ? h("span", { class: "chip green" }, "live reconfiguration available") : h("span", { class: "chip amber" }, "stock: big changes restart it")),
+        newer ? [h("dt", null, "Newest release"), h("dd", null, newer)] : null),
+      busy ? h("div", { class: "banner blue" }, h("span", { class: "spin" }), h("div", { class: "grow" }, st.state === "running" ? st.message : "Waiting for the builder…")) :
+        st.state === "error" ? h("div", { class: "banner red" }, icon("alert"), h("div", { class: "grow" }, st.message)) :
+        st.message ? h("div", { class: "banner green" }, icon("check"), h("div", { class: "grow" }, st.message)) : null,
+      inst.patched && run.reachable && !run.reconfigure ? h("div", { class: "banner amber" }, icon("info"), h("div", { class: "grow" }, "The patched odr-dabmux is installed but the multiplexer still runs the old one. It switches at its next restart, or restart it now (a few seconds off air)."),
+        btn("Restart odr-dabmux", { cls: "danger ghost", onclick: async () => { if (await confirmDialog("Restart odr-dabmux now? Every station goes off air for a few seconds.", { danger: true, okText: "Restart" })) { try { const r = await api("POST", "/api/dabmux/restart", {}); toast(r.log.join(" "), "ok"); setTimeout(load, 3000); } catch (e) { /* toasted */ } } } })) : null,
+      d.log ? h("details", null, h("summary", null, "Build log"), h("div", { class: "code log" }, d.log)) : null,
+      h("div", { class: "row wrap" }, h("span", { class: "spacer" }),
+        btn("Check", { icon: "refresh", disabled: busy, onclick: () => req("status") }),
+        inst.stock ? btn("Roll back", { cls: "ghost danger", disabled: busy, onclick: () => req("rollback", "Go back to the original odr-dabmux? It is used from the next start of the multiplexer.") }) : null,
+        newer ? btn(`Build ${newer} + patch`, { disabled: busy, onclick: () => req("latest", `Download odr-dabmux ${newer}, build it with the patch and your build options, test it and install it? The running multiplexer is not touched.`) }) : null,
+        btn(inst.patched ? "Rebuild patched" : "Build patched odr-dabmux", { cls: "primary", icon: "zap", disabled: busy, onclick: () => req("build", "Build odr-dabmux (same version) with the patch and your build options, test it with your mux config and install it? The running multiplexer is not touched.") })));
+    clearTimeout(timer);
+    if (busy && document.body.contains(card)) timer = setTimeout(load, 2000);
+  };
+  load();
+  return card;
+}
 
 function updatesCard() {
   const body = h("div", { class: "stack" });

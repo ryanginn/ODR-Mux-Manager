@@ -4,6 +4,7 @@
 #   sudo ./install.sh --yes           accept defaults
 #   sudo ./install.sh --port 8092 --bind 0.0.0.0 --user ryan
 #   sudo ./install.sh --with-ffmpeg   also build a private ffmpeg (libx264 + libfdk_aac) for DMB
+#   sudo ./install.sh --no-dabmux-patch   don't build the patched odr-dabmux (live reconfiguration)
 set -euo pipefail
 
 APP=odr-mux-manager
@@ -20,6 +21,7 @@ RUN_USER=""
 RELOAD=""
 ASSUME_YES=0
 WITH_FFMPEG=""
+DABMUX_PATCH=""
 
 die() { echo "error: $*" >&2; exit 1; }
 warn() { echo "warning: $*" >&2; }
@@ -32,6 +34,8 @@ while [ $# -gt 0 ]; do
         -y|--yes) ASSUME_YES=1; shift ;;
         --with-ffmpeg) WITH_FFMPEG=1; shift ;;
         --no-ffmpeg) WITH_FFMPEG=0; shift ;;
+        --no-dabmux-patch) DABMUX_PATCH=no; shift ;;
+        --dabmux-patch) DABMUX_PATCH=yes; shift ;;
         -h|--help) sed -n '2,6p' "$0"; exit 0 ;;
         *) die "unknown option $1" ;;
     esac
@@ -167,6 +171,7 @@ else
 fi
 install -d -m 2750 -o root -g "$RUN_GROUP" "/var/lib/$APP-update"
 install -m 755 "$SRC/packaging/$APP-update.sh" "/usr/local/sbin/$APP-update"
+install -m 755 "$SRC/packaging/$APP-dabmux.sh" "/usr/local/sbin/$APP-dabmux"
 install -m 644 "$SRC/packaging/$APP-update.service" "/etc/systemd/system/$APP-update.service"
 install -m 644 "$SRC/packaging/$APP-update.path" "/etc/systemd/system/$APP-update.path"
 
@@ -188,10 +193,21 @@ else
 fi
 rm -f "$TMP_SUDO"
 
+# patched odr-dabmux (live reconfiguration): built in the background by the root-side updater with
+# the options the installed odr-dabmux was built with. It only replaces the program file; a running
+# multiplexer keeps going and picks it up at its next start. Turn off with --no-dabmux-patch.
+if [ -n "$DABMUX_PATCH" ]; then
+    printf 'AUTO=%s\n' "$DABMUX_PATCH" > "$CONF_DIR/dabmux.conf"; chmod 644 "$CONF_DIR/dabmux.conf"
+fi
+
 systemctl daemon-reload
 systemctl enable "$APP" >/dev/null 2>&1
 systemctl enable --now "$APP-update.path" >/dev/null 2>&1 || warn "could not enable $APP-update.path"
 systemctl restart "$APP"
+if command -v odr-dabmux >/dev/null 2>&1 && ! grep -qs '^AUTO=no' "$CONF_DIR/dabmux.conf"; then
+    echo dabmux-auto > "$DATA/update-request" && chown "$RUN_USER:$RUN_GROUP" "$DATA/update-request"
+    echo "  Building the patched odr-dabmux in the background (Settings -> odr-dabmux shows progress)."
+fi
 
 
 for _ in $(seq 1 20); do

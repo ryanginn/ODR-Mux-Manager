@@ -1,0 +1,305 @@
+From 6ba9b2c06c56af005dde80dd50d9fc4bebfb0ab8 Mon Sep 17 00:00:00 2001
+From: ODR Mux Manager <noreply@localhost>
+Date: Mon, 14 Dec 2026 16:07:25 +0000
+Subject: [PATCH] Live reconfiguration over the remote control
+
+'set mux reconfigure 1' makes the multiplexer read its configuration file
+again and switch to it between two frames, without a restart. The new
+configuration is checked like at startup first; when it is rejected
+nothing changes and 'get mux reconfigure' says why. Subchannels whose
+input (same URI, same kind of input) already exists keep it, so their
+sockets and buffers are not touched. The ensemble id, ECC, transmission
+mode and FIG scheduler still need a restart.
+---
+ src/DabMultiplexer.cpp | 215 +++++++++++++++++++++++++++++++++++++++++
+ src/DabMultiplexer.h   |   9 ++
+ 2 files changed, 224 insertions(+)
+
+diff --git a/src/DabMultiplexer.cpp b/src/DabMultiplexer.cpp
+index 1d580ec..295d29d 100644
+--- a/src/DabMultiplexer.cpp
++++ b/src/DabMultiplexer.cpp
+@@ -25,6 +25,8 @@
+ 
+ #include <cmath>
+ #include <set>
++#include <algorithm>
++#include <typeinfo>
+ #include <memory>
+ #include <boost/property_tree/info_parser.hpp>
+ #include <boost/property_tree/json_parser.hpp>
+@@ -150,6 +152,7 @@ DabMultiplexer::DabMultiplexer(DabMultiplexerConfig& config, ClockTAI& clock_tai
+     RC_ADD_PARAMETER(frames, "Show number of frames generated [read-only]");
+     RC_ADD_PARAMETER(tist_offset, "Configured tist-offset");
+     RC_ADD_PARAMETER(reload_linking, "Write 1 to this parameter to trigger a reload of the linkage sets, frequency info and other-services from the config [write-only]");
++    RC_ADD_PARAMETER(reconfigure, "Write 1 to load the whole config file again and switch to it without a restart. Read it for the result of the last one.");
+     RC_ADD_PARAMETER(fic_repetition_correction, "In highly loaded ensembles, nominal repetition rates cannot be respected. Increase this correction factor to allow longer deadlines.");
+ }
+ 
+@@ -553,6 +556,8 @@ size_t DabMultiplexer::fig_carousel_write_fibs(uint8_t* buf, uint64_t current_fr
+ /*  Each call creates one ETI frame */
+ void DabMultiplexer::mux_frame(std::vector<std::shared_ptr<DabOutput> >& outputs)
+ {
++    apply_pending_reconfiguration();
++
+     unsigned char etiFrame[6144];
+     unsigned short index = 0;
+ 
+@@ -958,6 +963,16 @@ void DabMultiplexer::set_parameter(const std::string& parameter,
+     else if (parameter == "reload_linking") {
+         reload_linking();
+     }
++    else if (parameter == "reconfigure") {
++        if (value != "1") {
++            throw ParameterError("Write 1 to reconfigure");
++        }
++        {
++            std::lock_guard<std::mutex> lock(m_reconfigure_mutex);
++            m_reconfigure_status = "pending";
++        }
++        m_reconfigure_requested = true;
++    }
+     else if (parameter == "fic_repetition_correction") {
+         try {
+             if (m_fig_carousel_classic)
+@@ -992,6 +1007,10 @@ const std::string DabMultiplexer::get_parameter(const std::string& parameter) co
+             "' is not write-only in controllable " << get_rc_name();
+         throw ParameterError(ss.str());
+     }
++    else if (parameter == "reconfigure") {
++        std::lock_guard<std::mutex> lock(m_reconfigure_mutex);
++        ss << m_reconfigure_status;
++    }
+     else if (parameter == "fic_repetition_correction") {
+         if (m_fig_carousel_classic) {
+             ss << m_fig_carousel_classic->get_rate_correction();
+@@ -1025,3 +1044,199 @@ const json::map_t DabMultiplexer::get_all_values() const
+     return map;
+ }
+ 
++
++
++/* ------------------------------------------------------------------------
++ * Live reconfiguration
++ *
++ * Runs in the mux thread, between two frames, when "set mux reconfigure 1"
++ * was received. The config file is parsed into a new ensemble, which is
++ * checked like at startup before anything is changed. Subchannels whose
++ * input (same URI, same kind of input) already exists keep that input, so
++ * their sockets and buffers are untouched; new inputs are opened, unused
++ * ones are closed with the old ensemble. The ensemble id, ECC, transmission
++ * mode and FIG scheduler cannot change this way.
++ * ------------------------------------------------------------------------ */
++void DabMultiplexer::apply_pending_reconfiguration()
++{
++    if (not m_reconfigure_requested.exchange(false)) {
++        return;
++    }
++
++    auto set_status = [&](const std::string& s) {
++        std::lock_guard<std::mutex> lock(m_reconfigure_mutex);
++        m_reconfigure_status = s;
++    };
++
++    auto old_ensemble = ensemble;
++    std::shared_ptr<dabEnsemble> new_ensemble;
++    DabMultiplexerConfig new_conf;
++
++    // 1. parse and check, without touching what is on air
++    try {
++        new_conf.read(m_config.config_file());
++        if (not new_conf.valid()) {
++            throw std::runtime_error("cannot read " + m_config.config_file());
++        }
++        new_ensemble = std::make_shared<dabEnsemble>();
++        parse_ptree(new_conf.pt, new_ensemble);
++
++        if (new_ensemble->id != old_ensemble->id or
++                new_ensemble->ecc != old_ensemble->ecc or
++                new_ensemble->transmission_mode != old_ensemble->transmission_mode or
++                new_ensemble->fic_scheduler != old_ensemble->fic_scheduler) {
++            throw std::runtime_error("the ensemble id, ECC, mode and FIG scheduler need a restart");
++        }
++        if (new_ensemble->subchannels.empty()) {
++            throw std::runtime_error("no subchannel");
++        }
++
++        ensemble = new_ensemble;
++        prepare_subchannels();
++        prepare_services_components();
++        if (not ensemble->validate_linkage_sets()) {
++            throw std::runtime_error("linkage set definition error");
++        }
++
++        unsigned total_cu = 0;
++        for (const auto& sub : ensemble->subchannels) {
++            total_cu += sub->getSizeCu();
++        }
++        if (total_cu > 864) {
++            throw std::runtime_error("total size " + std::to_string(total_cu) + " CU exceeds 864");
++        }
++    }
++    catch (const std::exception& e) {
++        ensemble = old_ensemble;
++        etiLog.level(warn) << "Reconfiguration rejected, nothing changed: " << e.what();
++        set_status(std::string("rejected: ") + e.what());
++        return;
++    }
++    catch (...) {
++        ensemble = old_ensemble;
++        etiLog.level(warn) << "Reconfiguration rejected, nothing changed";
++        set_status("rejected: invalid configuration");
++        return;
++    }
++
++    // 2. switch: reuse inputs that did not change, open the others
++    try {
++        std::vector<std::shared_ptr<DabSubchannel> > to_open;
++        std::set<Inputs::InputBase*> reused;
++
++        for (auto& sub : ensemble->subchannels) {
++            std::shared_ptr<Inputs::InputBase> keep;
++            for (const auto& old : old_ensemble->subchannels) {
++                if (old->inputUri == sub->inputUri and old->input and sub->input and
++                        typeid(*old->input) == typeid(*sub->input) and
++                        reused.count(old->input.get()) == 0) {
++                    keep = old->input;
++                    break;
++                }
++            }
++            if (keep) {
++                reused.insert(keep.get());
++                sub->input = keep;
++            }
++            else {
++                to_open.push_back(sub);
++            }
++        }
++
++        // free the inputs that are no longer used before opening new ones,
++        // which may want the same port
++        for (auto& old : old_ensemble->subchannels) {
++            if (old->input and reused.count(old->input.get()) == 0) {
++                old->input->close();
++                old->input.reset();
++            }
++        }
++
++        for (auto subchannel = ensemble->subchannels.begin();
++                subchannel != ensemble->subchannels.end();
++                ++subchannel) {
++            auto& sub = *subchannel;
++            dabProtection* protection = &sub->protection;
++            if (subchannel == ensemble->subchannels.begin()) {
++                sub->startAddress = 0;
++            }
++            else {
++                sub->startAddress = (*(subchannel - 1))->startAddress +
++                    (*(subchannel - 1))->getSizeCu();
++            }
++
++            if (std::find(to_open.begin(), to_open.end(), sub) != to_open.end()) {
++                sub->input->open(sub->inputUri);
++            }
++
++            int subch_bitrate = sub->input->setBitrate(sub->bitrate);
++            if (subch_bitrate <= 0) {
++                throw std::runtime_error("can't set bitrate for source " + sub->inputUri);
++            }
++            sub->bitrate = subch_bitrate;
++
++            if (protection->form == UEP) {
++                protection->form = EEP;
++                for (int i = 0; i < 64; i++) {
++                    if (sub->bitrate == BitRateTable[i] and
++                            protection->level == ProtectionLevelTable[i]) {
++                        protection->form = UEP;
++                        protection->uep.tableIndex = i;
++                    }
++                }
++            }
++
++            if (protection->form == EEP and
++                    protection->eep.profile == EEP_B and
++                    subch_bitrate % 32 != 0) {
++                throw std::runtime_error("EEP_B needs a bitrate that is a multiple of 32 for " + sub->inputUri);
++            }
++        }
++
++        const auto last = *(ensemble->subchannels.end() - 1);
++        if (last->startAddress + last->getSizeCu() > 864) {
++            throw std::runtime_error("total size in CU exceeds 864");
++        }
++    }
++    catch (const std::exception& e) {
++        // inputs may already be closed: the safe way out is the normal start with the new file
++        etiLog.level(alert) << "Reconfiguration failed while switching (" << e.what() <<
++            "), exiting so that the multiplexer is restarted with the new configuration";
++        set_status(std::string("failed: ") + e.what());
++        throw MuxInitException();
++    }
++
++    // 3. new FIG carousel for the new ensemble
++    auto time_func = [&]() { return m_time.get_milliseconds_seconds(); };
++    m_fig_carousel_classic.reset();
++    m_fig_carousel_priority.reset();
++    switch (m_scheduler_type) {
++        case FIC::FIGSchedulerType::Classic:
++            m_fig_carousel_classic.emplace(ensemble, time_func, false);
++            break;
++        case FIC::FIGSchedulerType::ClassicRateTuning:
++            m_fig_carousel_classic.emplace(ensemble, time_func, true);
++            break;
++        case FIC::FIGSchedulerType::Priority:
++            m_fig_carousel_priority.emplace(ensemble, time_func);
++            break;
++    }
++    if (m_fig_carousel_classic) {
++        m_fig_carousel_classic->set_rate_correction(
++                new_conf.pt.get<double>("general.fic-repetition-correction", 1.0));
++    }
++
++    if (ensemble->reconfig_counter == dabEnsemble::RECONFIG_COUNTER_HASH) {
++        // a new configuration gets a new FIG 0/7 count
++        ensemble->reconfig_counter = (old_ensemble->reconfig_counter + 1) % 1024;
++    }
++
++    rcs.remove_controllable(old_ensemble.get());
++    rcs.enrol(ensemble.get());
++    old_ensemble.reset();
++
++    etiLog.level(info) << "Reconfigured: " << ensemble->services.size() << " services, " <<
++        ensemble->subchannels.size() << " subchannels";
++    set_status("ok");
++    printEnsemble(ensemble);
++}
+diff --git a/src/DabMultiplexer.h b/src/DabMultiplexer.h
+index 63e7edf..7108be9 100644
+--- a/src/DabMultiplexer.h
++++ b/src/DabMultiplexer.h
+@@ -43,6 +43,8 @@
+ #include <string>
+ #include <memory>
+ #include <boost/property_tree/ptree.hpp>
++#include <atomic>
++#include <mutex>
+ 
+ constexpr uint32_t ETI_FSYNC1 = 0x49C5F8;
+ 
+@@ -117,6 +119,13 @@ class DabMultiplexer : public RemoteControllable {
+ 
+         void reload_linking();
+ 
++        /* Live reconfiguration: "set mux reconfigure 1" asks the mux thread to load the
++         * config file again and switch to it between two frames. */
++        void apply_pending_reconfiguration();
++        std::atomic<bool> m_reconfigure_requested = false;
++        mutable std::mutex m_reconfigure_mutex;
++        std::string m_reconfigure_status = "none";
++
+         DabMultiplexerConfig& m_config;
+ 
+         MuxTime m_time;
+-- 
+2.43.0
+

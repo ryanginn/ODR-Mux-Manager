@@ -109,6 +109,23 @@ def cmd_check(args):
     return 1 if any(i['severity'] == 'error' for i in issues) else 0
 
 
+def cmd_precheck_dabmux(args):
+    """Used by the odr-dabmux builder: does this odr-dabmux program accept the live mux config?"""
+    from . import config
+    from .validate import check_with_dabmux
+    cfg = config.load(args.config)
+    if not cfg.get('mux_path'):
+        print('no mux imported yet: nothing to test')
+        return 0
+    with open(cfg['mux_path'], encoding='utf-8', errors='surrogateescape') as f:
+        text = f.read()
+    v = check_with_dabmux(text, args.binary)
+    print(v.get('message', ''))
+    if v.get('log'):
+        print(v['log'])
+    return 0 if v['ok'] or v.get('skipped') else 1
+
+
 def main(argv=None):
     raw = list(sys.argv[1:] if argv is None else argv)
     # encoder helpers run from supervisor: pass their options straight through
@@ -131,6 +148,8 @@ def main(argv=None):
     d.add_argument('rest', nargs=argparse.REMAINDER)
     o = sub.add_parser('dmb-outer', help='apply DMB outer coding (RS 204,188 + interleaver) to a TS on stdin')
     o.add_argument('--udp', help='send to host:port instead of stdout')
+    pc = sub.add_parser('precheck-dabmux', help='test-run an odr-dabmux program on the live mux config')
+    pc.add_argument('binary')
     args = ap.parse_args(argv)
     if args.cmd in (None, 'serve'):
         if args.cmd is None:
@@ -140,6 +159,8 @@ def main(argv=None):
         return cmd_setup_token(args)
     if args.cmd == 'check':
         return cmd_check(args)
+    if args.cmd == 'precheck-dabmux':
+        return cmd_precheck_dabmux(args)
     if args.cmd == 'dmb-encode':
         from .dmb import encode_main
         return encode_main(args.rest)
