@@ -42,6 +42,7 @@ DEFAULTS = {
     'silence_secs': 10,
     'check_fs': True,
     'stats_dir': '/var/tmp',
+    'tone_dir': '/var/tmp/odr-mux-manager-tones',   # FIFOs the built-in test tone is played into
     'encoder_user': None,
     'tool_paths': {},                 # override odr-audioenc / odr-dabmux / odr-padenc / ffmpeg paths
 }

@@ -19,7 +19,12 @@ it imports what is there, without changing anything until you click **Apply**.
   - edit service, subchannel/protection (live CU), components and secondary components
   - encoders: GStreamer/VLC/ALSA/JACK/file input, picked from what your odr-audioenc build supports
   - codec: DAB+ AAC/HE/HEv2 or **MP2 with psy model and channel mode**
-  - PAD, DLS and slide settings
+  - PAD, DLS and slide settings; type the DLS text and add or remove slides right on the page
+    (written into the station's files at once, no Apply)
+  - **built-in test tone** as an input, for testing before launch: sine, EBU stereo ident, or
+    left/right/both, at any frequency and level. The manager plays it into a FIFO that odr-audioenc
+    reads as a raw file input (`tone_dir` in the config, default `/var/tmp/odr-mux-manager-tones`),
+    so it works with any odr-audioenc build; with the manager stopped the encoder sends silence
 - **Local ↔ external feed**:
   - stations fed by EDI/ZMQ from another machine get no encoders
   - switching a station to external parks its encoders; switching back restores them exactly

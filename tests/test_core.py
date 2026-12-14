@@ -1136,3 +1136,74 @@ def test_plan_keeps_positions_from_the_running_mux(tmp_path):
         assert plan['mode'] == 'restart' and 'pack' in plan['why'], plan
     finally:
         rc.close()
+
+
+def test_test_tone_input_and_writer(tmp_path):
+    import os
+    import struct
+    import threading
+    from odr_mux import tone
+    from odr_mux.encoders import Args, input_of, set_input
+    # settings live in the FIFO's name
+    t = tone.validate({'mode': 'ebu', 'freq': '440', 'level': '-12'})
+    path = tone.path_for(str(tmp_path), 'P05', t)
+    assert path.endswith('/P05.ebu.440Hz.-12dB.fifo') and tone.parse(path) == t
+    assert tone.parse('/x/P05.dls') is None
+    for bad in ({'mode': 'noise'}, {'freq': 5}, {'level': 3}, {'freq': 'x'}):
+        with pytest.raises(ValueError):
+            tone.validate(bad)
+    # ebu: left breaks for 250 ms every 3 s, right never does
+    pcm = tone.render(t, 48000, 2)
+    assert len(pcm) == 3 * 48000 * 4
+    s = struct.unpack('<%dh' % (len(pcm) // 2), pcm)
+    peak = lambda xs: max(abs(x) for x in xs)
+    assert peak(s[2 * 2400:2 * 9600:2]) == 0 and peak(s[2 * 2400 + 1:2 * 9600:2]) > 8000   # 50-200 ms
+    assert abs(peak(s[2 * 24000::2]) - 32767 * 10 ** (-12 / 20)) < 50
+    # the encoder reads the FIFO as a raw file input that survives the writer going away
+    a = Args.parse(['odr-audioenc', '--gst-uri=http://x/y', '-b', '64', '-e', 'tcp://127.0.0.1:9001'])
+    set_input(a, 'tone', path)
+    assert input_of(a) == ('file', 'input', path) and a.get('format') == 'raw' and a.has('fifo-silence')
+    set_input(a, 'gstreamer', 'http://x/z')
+    assert input_of(a)[0] == 'gstreamer' and a.get('format') is None and not a.has('fifo-silence')
+    # a station switched to the tone and back
+    p = Project.load(MP2, MP2 / 'conf.mux', [MP2 / 'supervisor' / 'odr-encoders.conf'], settings={'tone_dir': str(tmp_path)})
+    st = next(x for x in p.stations() if x['feed'] == 'local' and x['kind'] == 'audio')
+    ops.update_station(p, st['id'], {'encoder': {'input_kind': 'tone', 'tone': {'mode': 'sine', 'freq': 1000, 'level': -18}}})
+    e = p.station(st['id'])['encoder']
+    assert e['input_kind'] == 'tone' and e['tone'] == {'mode': 'sine', 'freq': 1000, 'level': -18}
+    assert e['input'].startswith(str(tmp_path) + '/')
+    with pytest.raises(ops.OpError):
+        ops.update_station(p, st['id'], {'encoder': {'input_kind': 'tone', 'tone': {'freq': 99999}}})
+    ops.update_station(p, st['id'], {'encoder': {'input_kind': 'gstreamer', 'input': 'http://example.com/live'}})
+    e = p.station(st['id'])['encoder']
+    assert e['input_kind'] == 'gstreamer' and e['tone'] is None
+    # a new station on the tone
+    r = ops.add_station(p, {'label': 'Tone test', 'sid': '0x2EEF', 'codec': 'hev2', 'bitrate': 48, 'feed': 'local',
+                            'encoder': {'input_kind': 'tone', 'tone': {'mode': 'lr', 'freq': 400, 'level': -20}}})
+    e = p.station('2EEF')['encoder']
+    assert e['tone'] == {'mode': 'lr', 'freq': 400, 'level': -20} and e['input'].endswith('.lr.400Hz.-20dB.fifo')
+    # the service feeds what the live config asks for, in real time, and stops when it no longer does
+    want = {'on': True}
+
+    class _WS:
+        configured = True
+
+        def live(self):
+            enc = {'input': path, 'tone': t, 'rate': 48000, 'channels': 2}
+            return type('P', (), {'stations': lambda self: [{'encoder': enc if want['on'] else None}]})()
+    svc = tone.ToneService(_WS(), {})
+    svc.sync()
+    got = bytearray()
+    fd = os.open(path, os.O_RDONLY)     # the encoder side
+    import time
+    end = time.monotonic() + 0.6
+    while time.monotonic() < end:
+        got += os.read(fd, 65536)
+    assert svc.status(path) == 'playing'
+    # 0.6 s plus the 0.2 s written ahead, at 192000 bytes a second
+    assert 0.6 * 192000 < len(got) < 1.0 * 192000
+    want['on'] = False
+    svc.sync()
+    assert svc.status(path) is None
+    os.close(fd)
+    svc.stop()

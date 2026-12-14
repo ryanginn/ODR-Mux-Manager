@@ -161,9 +161,12 @@ def update_encoder(p: Project, st: dict, enc: dict, pad: dict):
     prog = p.program(st['audio_program'])
     a = Args.parse(prog.argv)
     old_input = (st['encoder'] or {}).get('input')
-    if 'input_kind' in enc or 'input' in enc:
+    if 'input_kind' in enc or 'input' in enc or 'tone' in enc:
         kind = enc.get('input_kind') or st['encoder']['input_kind'] or 'gstreamer'
-        val = unmask(enc.get('input', old_input), old_input)
+        if kind == 'tone':
+            val = tone_path(p, st['ptag'] or st['id'], enc.get('tone') or st['encoder'].get('tone') or {})
+        else:
+            val = unmask(enc.get('input', old_input), old_input)
         set_input(a, kind, val)
     if 'codec' in enc:
         set_codec(a, enc['codec'])
@@ -332,6 +335,14 @@ def _template_entries(p: Project, tool: str, name: str) -> dict:
     return d
 
 
+def tone_path(p: Project, key: str, t: dict) -> str:
+    from . import tone
+    try:
+        return tone.path_for(tone.tone_dir(p.settings), key, t)
+    except ValueError as e:
+        raise OpError(str(e))
+
+
 def _bin(p: Project, tool: str) -> str:
     for s in p.programs():
         if tool_of(s.argv) == tool:
@@ -368,7 +379,8 @@ def create_encoders(p: Project, st_label: str, ptag: str, port: int, enc: dict, 
                                 argv=pa.to_argv())
         after = pad_sec
     a = Args('audioenc', _bin(p, 'audioenc'))
-    set_input(a, enc.get('input_kind') or 'gstreamer', enc.get('input') or '')
+    kind = enc.get('input_kind') or 'gstreamer'
+    set_input(a, kind, tone_path(p, ptag, enc.get('tone') or {}) if kind == 'tone' else enc.get('input') or '')
     a.set('drift-comp', enc.get('drift_comp', True))
     a.set('silence', str(enc.get('silence', 60)))
     a.set('bitrate', str(enc.get('bitrate') or 64))

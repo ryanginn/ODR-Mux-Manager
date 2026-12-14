@@ -428,6 +428,9 @@ def get_station(sid):
               or i['ref'].get('program') in (s['audio_program'], s['pad_program'])]
     pub = _station_public(s, current_user(), reveal)
     pub['issues'] = [] if off else issues
+    tones = current_app.config.get('TONES')
+    if pub.get('encoder') and pub['encoder'].get('tone') and tones:
+        pub['encoder']['tone_state'] = tones.status(s['encoder']['input'])
     pub['offair'] = off
     if off:
         pub['offair_since'] = next((o['since'] for o in ops.offair_stations(ws().draft()) if o['id'] == sid), None)
@@ -453,6 +456,121 @@ def put_station(sid):
     if new != sid and dyn():
         dyn().rename(sid, new)
     return get_station(new)
+
+
+# ---------------------------------------------------------------- DLS text and slides
+SLIDE_EXT = {'.jpg', '.jpeg', '.png'}
+_SAFE_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9 ._()-]{0,99}$')
+
+
+def _pad_station(sid, write=False):
+    """The station (draft paths, off air too) whose DLS file and slide folder are edited.
+    Editors write; so do station users, for their own stations. Viewers only look."""
+    _need_project()
+    u = current_user()
+    if write and not is_editor(u) and u['role'] != 'station':
+        raise ApiError('Editor access required.', 403)
+    allowed = allowed_stations(u)
+    if allowed is not None and sid not in allowed:
+        raise ApiError('You do not have access to this station.', 403)
+    s = _draft_for(sid)[0].station(sid)
+    if not s:
+        raise ApiError('Station not found.', 404)
+    return s.get('encoder') or {}
+
+
+def _slide_path(enc, name):
+    d = enc.get('slide_dir')
+    if not d:
+        raise ApiError('This station has no slide folder (set one under DLS & slides).')
+    if not _SAFE_NAME.match(name or '') or Path(name).suffix.lower() not in SLIDE_EXT:
+        raise ApiError('Slides must be .jpg or .png files with a plain name.')
+    return Path(d) / name
+
+
+def _write_atomic(path: Path, data: bytes):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name('.' + path.name + '.tmp')      # odr-padenc skips it: not an image name
+    tmp.write_bytes(data)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+@bp.get('/api/stations/<sid>/pad-content')
+@require()
+def get_pad_content(sid):
+    from ..monitor import list_slides, read_dls
+    enc = _pad_station(sid)
+    dls = (enc.get('dls_files') or [None])[0]
+    d = enc.get('slide_dir')
+    slides = list_slides(d) if d else None
+    return jsonify(dls_file=dls, dls=read_dls(dls) if dls else None, slide_dir=d,
+                   slides=[x for x in slides if Path(x['name']).suffix.lower() in SLIDE_EXT] if slides is not None else None)
+
+
+@bp.put('/api/stations/<sid>/pad-content/dls')
+@require()
+def put_pad_dls(sid):
+    enc = _pad_station(sid, write=True)
+    dls = (enc.get('dls_files') or [None])[0]
+    if not dls:
+        raise ApiError('This station has no DLS file (set one under DLS & slides).')
+    text = ' '.join(str(json_body().get('text') or '').split())
+    if len(text) > 128:
+        raise ApiError('DLS text is at most 128 characters.')
+    try:
+        _write_atomic(Path(dls), (text + '\n').encode('utf-8'))
+    except OSError as e:
+        raise ApiError(f'Could not write {dls}: {e.strerror}')
+    audit('station.dls', sid, {'text': text})
+    return get_pad_content(sid)
+
+
+@bp.post('/api/stations/<sid>/pad-content/slides')
+@require()
+def add_pad_slide(sid):
+    import base64
+    import binascii
+    enc = _pad_station(sid, write=True)
+    body = json_body()
+    path = _slide_path(enc, os.path.basename(str(body.get('name') or '')))
+    try:
+        data = base64.b64decode(str(body.get('data') or ''), validate=True)
+    except (binascii.Error, ValueError):
+        raise ApiError('The slide could not be read.')
+    if not (data.startswith(b'\xff\xd8\xff') or data.startswith(b'\x89PNG\r\n\x1a\n')):
+        raise ApiError('Slides must be JPEG or PNG images.')
+    if len(data) > 4 * 1024 * 1024:
+        raise ApiError('Slides are at most 4 MB (odr-padenc shrinks them to fit).')
+    try:
+        _write_atomic(path, data)
+    except OSError as e:
+        raise ApiError(f'Could not write {path}: {e.strerror}')
+    audit('station.slide.add', sid, {'name': path.name})
+    return get_pad_content(sid)
+
+
+@bp.get('/api/stations/<sid>/pad-content/slides/<name>')
+@require()
+def get_pad_slide(sid, name):
+    p = _slide_path(_pad_station(sid), name)
+    if not p.is_file():
+        raise ApiError('Not found.', 404)
+    return send_file(p, max_age=5)
+
+
+@bp.delete('/api/stations/<sid>/pad-content/slides/<name>')
+@require()
+def delete_pad_slide(sid, name):
+    p = _slide_path(_pad_station(sid, write=True), name)
+    try:
+        p.unlink()
+    except FileNotFoundError:
+        raise ApiError('Not found.', 404)
+    except OSError as e:
+        raise ApiError(f'Could not remove {p}: {e.strerror}')
+    audit('station.slide.remove', sid, {'name': name})
+    return get_pad_content(sid)
 
 
 # ---------------------------------------------------------------- simple linking

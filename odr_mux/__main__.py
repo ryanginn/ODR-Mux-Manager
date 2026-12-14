@@ -73,10 +73,14 @@ def cmd_serve(args):
     dyn = DynPty(ws, cfg)
     from .scheduler import Scheduler, make_precheck
     sched = Scheduler(ws, cfg, make_precheck(ws, cfg))
+    from .tone import ToneService
+    tones = ToneService(ws, cfg)
     if not args.no_monitor:
         dyn.start()
         sched.start()
+        tones.start()
     app = create_app(cfg, ws, mon, dyn, sched)
+    app.config['TONES'] = tones
     from cheroot import wsgi
     server = wsgi.Server((cfg['bind'], int(cfg['port'])), app, numthreads=16, request_queue_size=64)
     print(f'ODR Mux Manager listening on {cfg["bind"]}:{cfg["port"]}', file=sys.stderr)
@@ -88,6 +92,7 @@ def cmd_serve(args):
         mon.stop()
         dyn.stop()
         sched.stop()
+        tones.stop()
         server.stop()
 
 
