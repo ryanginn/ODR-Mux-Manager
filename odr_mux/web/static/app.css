@@ -592,3 +592,7 @@ details summary { cursor: pointer; padding: 6px 0; }
 details.advanced { border: 1px solid var(--border); border-radius: 10px; padding: 12px 16px; }
 details.advanced > summary { cursor: pointer; }
 details.advanced[open] > summary { margin-bottom: 12px; }
+.choice { display: flex; gap: 12px; align-items: flex-start; padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px; cursor: pointer; }
+.choice.on { border-color: var(--accent); background: var(--card-2); }
+.choice input { margin-top: 3px; }
+.choice b { display: flex; gap: 8px; align-items: center; }

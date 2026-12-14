@@ -1750,6 +1750,29 @@ async function withProgress(title, promise) {
 }
 
 /* simple linking: FM + other DAB multiplexes per station (generates linking / FI / other-services) */
+function applyDialog(plan, apply) {
+  const mux = plan.mux_changed, sups = plan.sup_changed;
+  const restarts = [sups ? "changed encoders" : null, mux ? "odr-dabmux" : null].filter(Boolean).join(" and ");
+  const opts = [];
+  if (plan.live) opts.push(["auto", "Live, no restart", plan.mode === "reconfigure"
+    ? "odr-dabmux switches to the new config between frames; unchanged stations keep playing." + (sups ? " Changed encoders restart." : "") + " If odr-dabmux refuses the change it is restarted instead."
+    : "Sent over the odr-dabmux remote control: " + ((plan.changes || []).join("; ") || "nothing to change on air") + "." + (sups ? " Changed encoders restart." : "")]);
+  opts.push(["update", "Reload what changed", restarts ? `supervisor reread/update: only ${restarts} restart${sups && mux ? "" : "s"}.` : "Nothing needs restarting."]);
+  opts.push(["restart", "Full supervisor restart", "Restarts the supervisor service: every encoder and odr-dabmux start fresh. Takes longer; everything goes off air briefly."]);
+  opts.push(["none", "Write the files only", "Nothing is reloaded or restarted; the changes take effect when you restart things yourself."]);
+  let pick = plan.live ? "auto" : (plan.reload === "restart" ? "restart" : "update");
+  const list = h("div", { class: "stack tight" });
+  const draw = () => put(clear(list), opts.map(([k, l, desc]) => h("label", { class: "choice" + (pick === k ? " on" : "") },
+    h("input", { type: "radio", name: "apply-how", checked: pick === k, onchange: () => { pick = k; draw(); } }),
+    h("div", null, h("b", null, l, (k === "update" || k === "restart") && plan.reload === k && !plan.live ? h("span", { class: "chip" }, "Settings default") : null),
+      h("div", { class: "small muted" }, desc)))));
+  draw();
+  const m = modal({ title: "Apply changes", body: h("div", { class: "stack" },
+      !plan.live && mux && plan.why ? h("div", { class: "banner amber" }, icon("alert"), h("div", { class: "grow" }, "Can't go on air live: ", plan.why, ".")) : null,
+      list, h("p", { class: "small muted" }, "A backup is taken first.")),
+    foot: [btn("Cancel", { onclick: () => m.close() }), btn("Apply", { cls: "primary", onclick: () => { m.close(); apply(pick); } })] });
+}
+
 /* ============================== schedule ============================== */
 
 const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -2040,13 +2063,13 @@ async function pageChanges(root) {
   const [d, b] = await Promise.all([api("GET", "/api/draft"), api("GET", "/api/backups")]);
   const diffs = h("div", { class: "stack" }, d.diff.map((f) => h("details", { open: true }, h("summary", { class: "mono" }, f.path + (f.new ? " (new file)" : "")), diffView(f.diff))));
   const fsOps = (d.fs || []).filter((o) => o.op !== "stop_program");
-  const apply = async (force = false) => {
+  const apply = async (how = "auto", force = false) => {
     try {
-      const r = await withProgress("Applying", api("POST", "/api/apply", { force }, { quiet: true }));
+      const r = await withProgress("Applying", api("POST", "/api/apply", { force, how }, { quiet: true }));
       showResult(r);
     } catch (e) {
       if (e.status === 409) {
-        const r2 = await fetch("/api/apply", { method: "POST", headers: { "X-Requested-With": "odr-mux", "X-CSRF-Token": S.csrf, "Content-Type": "application/json" }, body: JSON.stringify({ force }) }).then((x) => x.json());
+        const r2 = await fetch("/api/apply", { method: "POST", headers: { "X-Requested-With": "odr-mux", "X-CSRF-Token": S.csrf, "Content-Type": "application/json" }, body: JSON.stringify({ force, how }) }).then((x) => x.json());
         if (r2.dabmux) {
           // odr-dabmux itself refused the config: don't offer "apply anyway"
           modal({ title: "odr-dabmux would not start with this config", wide: true, body: h("div", { class: "stack" },
@@ -2056,7 +2079,7 @@ async function pageChanges(root) {
           return;
         }
         const m = modal({ title: "Apply anyway?", body: h("div", { class: "stack" }, h("p", null, r2.message), issueList(r2.errors || [])),
-          foot: [btn("Cancel", { onclick: () => m.close() }), btn("Apply anyway", { cls: "danger", onclick: () => { m.close(); apply(true); } })] });
+          foot: [btn("Cancel", { onclick: () => m.close() }), btn("Apply anyway", { cls: "danger", onclick: () => { m.close(); apply(how, true); } })] });
       } else toast(e.message, "error");
     }
   };
@@ -2070,7 +2093,7 @@ async function pageChanges(root) {
       d.stale ? h("div", { class: "banner red" }, icon("alert"), "The files on disk changed since these edits started (someone edited them by hand). Applying will overwrite those changes. Discard the draft to start from the files on disk.") : null,
       h("div", { class: "row" }, h("h3", null, "Unapplied changes"), h("span", { class: "spacer" }),
         isEditor() ? btn("Discard", { cls: "ghost danger", icon: "trash", onclick: async () => { if (await confirmDialog("Throw away all unapplied changes?", { danger: true, okText: "Discard" })) { await api("POST", "/api/draft/discard", {}); pokeStatus(); route(); } } }) : null,
-        isEditor() ? btn("Apply now", { cls: "primary", icon: "zap", onclick: async () => { if (await confirmDialog(d.plan && d.plan.live ? (d.plan.mode === "reconfigure" ? "Write the files and have odr-dabmux switch over to them live? Nothing restarts; if odr-dabmux refuses the change it is restarted instead. A backup is taken first." : "Write the files and change it on air through the odr-dabmux remote control? Nothing restarts. A backup is taken first.") : "Write the files and reload supervisor / odr-dabmux as set in Settings (reread/update, or a full supervisor restart)? A backup is taken first.", { okText: "Apply" })) apply(); } }) : null),
+        isEditor() ? btn("Apply now", { cls: "primary", icon: "zap", onclick: () => applyDialog(d.plan || {}, apply) }) : null),
       d.plan && d.plan.mux_changed ? (d.plan.live
         ? h("div", { class: "banner green" }, icon("zap"), h("div", { class: "grow" }, h("b", null, "Goes on air live: odr-dabmux is not restarted. "), d.plan.mode === "reconfigure" ? "The patched odr-dabmux switches to the new configuration between frames; stations that are not changed keep playing." : (d.plan.changes || []).join("; ")))
         : h("div", { class: "banner amber" }, icon("alert"), h("div", { class: "grow" }, h("b", null, "odr-dabmux restarts on Apply"), d.plan.why ? ` (${d.plan.why}).` : ".", " Labels, PTY and linking changes on their own go on air without a restart."))) : null,

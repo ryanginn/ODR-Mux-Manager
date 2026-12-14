@@ -954,6 +954,8 @@ def get_draft():
         try:
             plan = ws().live_plan()
             info['plan'] = {k: plan.get(k) for k in ('mux_changed', 'live', 'mode', 'changes', 'why')}
+            info['plan']['sup_changed'] = ws().live().texts()['sups'] != ws().draft().texts()['sups']
+            info['plan']['reload'] = cfg().get('supervisor_reload') or 'update'
         except Exception as e:  # never let the preview break the page
             info['plan'] = {'mux_changed': True, 'live': False, 'changes': [], 'why': str(e)}
     return jsonify(info)
@@ -1010,7 +1012,7 @@ def _apply():
             return jsonify(ok=False, blocked=True, dabmux=True, message=f'odr-dabmux rejected the new config: {v["message"]}',
                            errors=[{'severity': 'error', 'code': 'dabmux', 'message': v['message'], 'ref': {}}],
                            log=v.get('log', '')), 409
-    res = ws().apply(current_user()['username'])
+    res = ws().apply(current_user()['username'], how=str(body.get('how') or 'auto'))
     if dabmux_note:
         res.setdefault('log', []).insert(0, 'note: ' + dabmux_note)
         res['warning'] = dabmux_note
