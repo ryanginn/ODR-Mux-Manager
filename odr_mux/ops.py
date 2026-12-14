@@ -585,3 +585,152 @@ def set_feed(p: Project, key, feed: str, opts: dict):
                                    after=_last_encoder_section(p))
         return f2
     raise OpError(f'unknown feed {feed}')
+
+
+# ---------------------------------------------------------------- off air / on air
+OFFAIR = 'odr-mux-manager-offair'
+
+
+def offair_stations(p: Project) -> List[dict]:
+    """Stations taken off air: kept, block for block, in a section odr-dabmux ignores."""
+    sec = p.sec(OFFAIR)
+    out = []
+    for blk in (sec.children if sec is not None and sec.children else []):
+        svcs = blk.child('services')
+        subs = blk.child('subchannels')
+        svc = svcs.children[0] if svcs is not None and svcs.children else None
+        sc = subs.children[0] if subs is not None and subs.children else None
+        out.append({'id': blk.key, 'label': svc.get('label') if svc is not None else blk.key,
+                    'type': sc.get('type') if sc is not None else None,
+                    'bitrate': parse_int(sc.get('bitrate'), 0) if sc is not None else 0,
+                    'cu': p.subch_cu(sc) if sc is not None else 0, 'since': blk.get('since')})
+    return out
+
+
+def _rerender(node: Node):
+    # written again with the indentation of its new place (comments are kept)
+    node.raw = None
+    node.raw_close = None
+    node.indent = None
+    for c in node.children or []:
+        _rerender(c)
+
+
+def _move(node: Node, to: Node, index: Optional[int] = None):
+    if node.parent is not None:
+        node.parent.remove(node)
+    _rerender(node)
+    to.append(node, None if index is None else min(index, len(to.children or [])))
+
+
+POS = 'odr-mux-manager-position'     # where a node was before it went off air
+NEXT = 'odr-mux-manager-before'       # ... and the node that followed it
+
+
+def take_off_air(p: Project, key: str, since: str = '') -> dict:
+    """Remove a station from the multiplex but keep everything to put it back exactly.
+
+    The service, its components, its subchannel, announcement clusters that use the subchannel and
+    linkage sets keyed on the service move into the off-air section. Encoders keep running, so
+    putting it back on is instant.
+    """
+    st = _station_or_fail(p, key)
+    sec = p.sec(OFFAIR, create=True)
+    if sec.child(st['id']) is not None:
+        raise OpError('This station is already off air.')
+    # subchannels without an id are numbered by odr-dabmux from their position: write the current
+    # numbers down, so the other stations keep theirs when this one leaves
+    eff = p.effective_subch_ids()
+    for sc in p.subchannels():
+        if sc.get('id') is None and eff.get(sc.key) is not None:
+            sc.set('id', str(eff[sc.key]))
+    blk = sec.block(st['id'])
+    if since:
+        blk.set('since', since, quoted=True)
+    svc_uid, sc_uid = st['service_uid'], st['subchannel_uid']
+    moves = []
+    if svc_uid:
+        moves.append(('services', p.service(svc_uid)))
+    for c in p.components():
+        if c.get('subchannel') == sc_uid or (svc_uid and c.get('service') == svc_uid):
+            moves.append(('components', c))
+    moves.append(('subchannels', p.subchannel(sc_uid)))
+    ens = p.sec('ensemble')
+    an = ens.child('announcements') if ens is not None else None
+    for cl in (an.children if an is not None and an.children else []):
+        if cl.get('subchannel') == sc_uid:
+            moves.append(('announcements', cl))
+    lk = p.sec('linking')
+    for ls in (lk.children if lk is not None and lk.children else []):
+        if svc_uid and ls.get('keyservice') == svc_uid:
+            moves.append(('linking', ls))
+    for where, node in moves:
+        if node is not None and node.parent is not None and node.parent.children:
+            sibs = node.parent.children
+            i = sibs.index(node)
+            node.set(POS, str(i))
+            if i + 1 < len(sibs):
+                node.set(NEXT, sibs[i + 1].key, quoted=True)
+    for where, node in moves:
+        if node is None:
+            continue
+        _move(node, blk.child(where) or blk.block(where))
+    for name in ('linking',):
+        s = p.sec(name)
+        if s is not None and not s.children:
+            p.mux.root.remove(s)
+    if an is not None and not an.children:
+        ens.remove(an)
+    return {'id': st['id'], 'label': st['label']}
+
+
+def put_on_air(p: Project, key: str) -> dict:
+    sec = p.sec(OFFAIR)
+    blk = sec.child(key) if sec is not None else None
+    if blk is None:
+        raise OpError('This station is not off air.')
+    subs = blk.child('subchannels')
+    for sc in (subs.children if subs is not None and subs.children else []):
+        if p.subchannel(sc.key) is not None:
+            raise OpError(f'Subchannel {sc.key} exists again; rename it before putting this station back.')
+        sid = parse_int(sc.get('id'))
+        if sid is None or sid in set(p.effective_subch_ids().values()):
+            sc.set('id', str(_free_subch_id(p)))
+        need = p.subch_cu(sc)
+        if p.cu_used() + need > cumod.TOTAL_CU:
+            raise OpError(f'Not enough room: the station needs {need} CU, {cumod.TOTAL_CU - p.cu_used()} are free.')
+    svcs = blk.child('services')
+    for s in (svcs.children if svcs is not None and svcs.children else []):
+        sid = parse_int(s.get('id'))
+        if p.service(s.key) is not None or any(parse_int(o.get('id')) == sid for o in p.services()):
+            raise OpError(f'Another service now uses {s.key} / SId {s.get("id")}.')
+    for where in ('services', 'subchannels', 'components', 'linking', 'announcements'):
+        part = blk.child(where)
+        if part is None:
+            continue
+        if where == 'announcements':
+            target = p.sec('ensemble', create=True).block('announcements')
+        else:
+            target = p.sec(where, create=True)
+        # back where they were, so the file reads as before
+        for node in sorted(part.children or [], key=lambda n: parse_int(n.get(POS), 10 ** 6)):
+            pos = parse_int(node.get(POS))
+            nxt = target.child(node.get(NEXT)) if node.get(NEXT) else None
+            if nxt is not None and nxt in (target.children or []):
+                pos = target.children.index(nxt)
+            node.remove(POS)
+            node.remove(NEXT)
+            _move(node, target, pos)
+    sec.remove(blk)
+    if not sec.children:
+        p.mux.root.remove(sec)
+    st = p.station(key)
+    return {'id': key, 'label': st['label'] if st else key}
+
+
+def _free_subch_id(p: Project) -> int:
+    used = set(p.effective_subch_ids().values())
+    for i in range(1, 64):
+        if i not in used:
+            return i
+    raise OpError('No free subchannel id.')

@@ -148,3 +148,60 @@ def test_changing_service_ids_keeps_working(tmp_path):
     r = a.put(f'/api/stations/{audio["id"]}', json={'service': {'label': audio['label'], 'id': '0x2FE1', 'ecc': '0xE1'}}, headers=ah)
     assert r.status_code == 200 and r.json['id'] == '2FE1'
     assert a.get('/api/stations/2FE1').json['service']['ecc'] == '0xE1'
+
+
+def test_linking_dynpty_and_dabmux_endpoints(env):
+    app, cfg, root = env
+    c = app.test_client()
+    c.post('/api/setup', json={'token': 'tok123', 'username': 'admin', 'password': 'a-long-password-1'}, headers=H)
+    a, ah = login(app, 'admin', 'a-long-password-1')
+    # other multiplex + a station's FM / DAB entries
+    r = a.put('/api/linkage/muxes', json={'muxes': [{'label': 'Regional', 'eid': 'CFCB', 'channels': ['5a', '11C']}]}, headers=ah)
+    assert r.status_code == 200, r.json
+    assert r.json['muxes'] == [{'eid': '0xCFCB', 'channels': ['5A', '11C'], 'adjacent': True, 'continuity': True, 'label': 'Regional'}]
+    sid = a.get('/api/stations').json['stations'][0]['id']
+    r = a.put(f'/api/stations/{sid}/linkage', json={'fm': '88.2 101,1', 'dab': [{'eid': '0xCFCB'}]}, headers=ah)
+    assert r.status_code == 200, r.json
+    assert r.json['stations'][sid]['fm'] == ['88.2', '101.1']
+    assert a.put(f'/api/stations/{sid}/linkage', json={'fm': '200'}, headers=ah).status_code == 400
+    d = a.get('/api/draft').json
+    assert d['plan']['live'] is True             # linking only: goes on air with reload_linking
+    # dynamic PTY config
+    r = a.put(f'/api/stations/{sid}/dynpty', json={'enabled': True, 'url': 'http://127.0.0.1:9/x', 'path': 'a.b',
+                                                   'rules': [{'match': 'news', 'pty': 1}], 'interval': 1}, headers=ah)
+    assert r.status_code == 200 and r.json['config']['interval'] == 5
+    assert a.put(f'/api/stations/{sid}/dynpty', json={'enabled': True, 'url': 'ftp://x'}, headers=ah).status_code == 400
+    r = a.post(f'/api/stations/{sid}/dynpty/test', json={'url': 'http://127.0.0.1:9/x'}, headers=ah)
+    assert r.status_code == 200 and not r.json['ok']
+    # odr-dabmux card: status works without the builder; requests need it installed
+    assert a.get('/api/dabmux').status_code == 200
+    assert a.post('/api/dabmux', json={'action': 'rm -rf'}, headers=ah).status_code == 400
+
+
+def test_schedule_endpoints(env):
+    app, cfg, root = env
+    c = app.test_client()
+    c.post('/api/setup', json={'token': 'tok123', 'username': 'admin', 'password': 'a-long-password-1'}, headers=H)
+    a, ah = login(app, 'admin', 'a-long-password-1')
+    d = a.get('/api/schedule').json
+    assert d['events'] == [] and d['stations']
+    sid = d['stations'][0]['id']
+    ev = {'name': 'Late show', 'repeat': 'weekly', 'days': [5, 6], 'start': '22:00', 'end': '23:30',
+          'actions': [{'type': 'label', 'station': sid, 'label': 'Late Show'},
+                      {'type': 'source', 'station': sid, 'input': 'https://u:secret@example.com/live?key=abc'}]}
+    assert a.post('/api/schedule', json={**ev, 'start': '25:00'}, headers=ah).status_code == 400
+    assert a.post('/api/schedule', json={**ev, 'actions': [{'type': 'label', 'station': sid, 'label': 'x' * 17}]},
+                  headers=ah).status_code == 400
+    r = a.post('/api/schedule', json=ev, headers=ah)
+    assert r.status_code == 200, r.json
+    eid = r.json['id']
+    got = a.get('/api/schedule').json['events'][0]
+    assert got['next'] and 'secret' not in json.dumps(got) and 'abc' not in json.dumps(got)
+    # saving it back masked keeps the real source
+    r = a.put(f'/api/schedule/{eid}', json={**got, 'name': 'Late show 2'}, headers=ah)
+    assert r.status_code == 200
+    stored = app.config['SCHEDULER'].event(eid)
+    assert stored['name'] == 'Late show 2' and 'secret' in stored['actions'][1]['input']
+    assert a.post('/api/schedule/nope/start', headers=ah).status_code == 404
+    assert a.delete(f'/api/schedule/{eid}', headers=ah).status_code == 200
+    assert a.get('/api/schedule').json['events'] == []

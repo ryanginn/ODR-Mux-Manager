@@ -31,7 +31,9 @@ DEFAULTS = {
     'supervisor_restart_cmd': 'sudo -n systemctl restart supervisor',
     'supervisor_sudo': 'auto',        # auto = use `sudo -n supervisorctl` when the socket refuses us | always | never
     'run_commands': True,             # False = write files only (dry environments, tests)
-    'validate_with_dabmux': True,     # test-run the new config through odr-dabmux before Apply writes it
+    'validate_with_dabmux': True,
+    'live_apply': True,               # labels / PTY / linking changes go on air over the remote control, no restart
+    'dabmux_rc': None,                # remote control: telnet port or tcp://host:port; default from the mux file     # test-run the new config through odr-dabmux before Apply writes it
     # monitoring
     'levels_source': 'dabmux',        # dabmux | stats | both
     'dabmux_mgmt': None,              # tcp://127.0.0.1:<managementport>, default from mux file

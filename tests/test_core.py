@@ -567,3 +567,386 @@ def test_dat_inspector_finds_address_mismatch(tmp_path):
     assert inspect(str(f), '0x3E8')['ok']
     f.write_bytes(b'not packets at all' * 50)
     assert not inspect(str(f), '0x1')['ok']
+
+
+# ------------------------------------------------------------------ live changes over the remote control
+class _FakeRC:
+    """Speaks odr-dabmux's telnet remote control: banner, '> ' prompts, 'ok' replies."""
+
+    def __init__(self, fail_on=None, reconfigure=None):
+        import socket
+        import threading
+        self.cmds, self.fail_on, self.reconfigure = [], fail_on, reconfigure
+        self.sock = socket.socket()
+        self.sock.bind(('127.0.0.1', 0))
+        self.sock.listen(4)
+        self.port = self.sock.getsockname()[1]
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        while True:
+            try:
+                c, _ = self.sock.accept()
+            except OSError:
+                return
+            with c:
+                c.sendall(b'ODR-DabMux Remote Control CLI\n**********\n> ')
+                f = c.makefile('rb')
+                for line in f:
+                    line = line.decode().strip()
+                    if line == 'quit':
+                        break
+                    self.cmds.append(line)
+                    if line == 'list':
+                        rep = 'srv-1\n\tlabel : x\n\tpty : x\n\tptysd : x\nmux\n\treload_linking : x\n'
+                        if self.reconfigure:
+                            rep += '\treconfigure : x\n'
+                    elif line == 'get mux reconfigure':
+                        rep = self.reconfigure or 'none'
+                    elif self.fail_on and self.fail_on in line:
+                        rep = 'Parameter is not exported'
+                    else:
+                        rep = 'ok'
+                    c.sendall(rep.encode() + b'> ')
+
+    def close(self):
+        self.sock.close()
+
+
+def _live_ws(tmp_path, rc_port):
+    from odr_mux.workspace import Workspace
+    root = _project_copy(tmp_path)
+    cfg = {'state_dir': str(tmp_path / 'state'), 'project_root': str(root), 'mux_path': str(root / 'conf.mux'),
+           'supervisor_paths': [str(root / 'supervisor' / 'odr-encoders.conf')], 'run_commands': True,
+           'dabmux_restart': 'none', 'dabmux_rc': str(rc_port)}
+    return Workspace(cfg), root
+
+
+def test_label_pty_and_linking_go_on_air_without_restart(tmp_path):
+    rc = _FakeRC()
+    try:
+        ws, root = _live_ws(tmp_path, rc.port)
+        uid = ws.live().services()[0].key
+
+        def change(p):
+            s = p.service(uid)
+            s.set('label', 'New Name')
+            s.set('shortlabel', 'New')
+            s.set('pty', '4')
+            s.set('pty-sd', 'dynamic')
+            ln = p.sec('linking', create=True).block('set-a')
+            ln.set('lsn', '0x123')
+        ws.edit(change, 'test', 'rename')
+        plan = ws.live_plan()
+        assert plan['live'], plan
+        r = ws.apply('test')
+        assert r['ok'] and r['live'], r
+        assert f'set {uid} label New Name,New' in rc.cmds
+        assert f'set {uid} pty 4' in rc.cmds and f'set {uid} ptysd dynamic' in rc.cmds
+        assert rc.cmds[-1] == 'set mux reload_linking 1'
+        assert 'New Name' in (root / 'conf.mux').read_text()
+    finally:
+        rc.close()
+
+
+def test_structural_changes_still_restart(tmp_path):
+    rc = _FakeRC()
+    try:
+        ws, root = _live_ws(tmp_path, rc.port)
+        sc = ws.live().subchannels()[0].key
+        ws.edit(lambda p: p.subchannel(sc).set('bitrate', '48'), 'test', 'bitrate')
+        plan = ws.live_plan()
+        assert not plan['live'] and 'subchannels' in plan['why']
+        r = ws.apply('test')
+        assert not r['live'] and not [c for c in rc.cmds if c.startswith('set')]
+    finally:
+        rc.close()
+
+
+def test_failed_live_change_falls_back_to_restart(tmp_path):
+    rc = _FakeRC(fail_on='pty')
+    try:
+        ws, root = _live_ws(tmp_path, rc.port)
+        uid = ws.live().services()[0].key
+        ws.edit(lambda p: p.service(uid).set('pty', '7'), 'test', 'pty')
+        r = ws.apply('test')
+        assert not r['live']
+        assert any('restarting odr-dabmux instead' in l for l in r['log'])
+        assert any('restart is disabled' in l for l in r['log'])
+    finally:
+        rc.close()
+
+
+# ------------------------------------------------------------------ dynamic PTY
+def test_dynpty_path_and_rules():
+    from odr_mux.dynpty import DynPtyError, extract, map_value, validate
+    data = {'now': {'genre': 'News', 'n': 12}, 'items': [{'type': 'Chart Show'}]}
+    assert extract(data, 'now.genre') == 'News'
+    assert extract(data, 'items[0].type') == 'Chart Show' and extract(data, 'items.0.type') == 'Chart Show'
+    with pytest.raises(DynPtyError):
+        extract(data, 'now.missing')
+    conf = validate({'enabled': True, 'url': 'http://x/y', 'rules': [{'match': 'news', 'pty': 1}, {'match': 'chart*', 'pty': 10},
+                                                                     {'match': '10-14', 'pty': 4}], 'default': 'keep'})
+    assert map_value('NEWS', conf)[0] == 1
+    assert map_value('Chart Show', conf)[0] == 10
+    assert map_value(12, conf)[0] == 4
+    assert map_value('jazz', conf)[0] is None
+    assert map_value(25, {**conf, 'numbers': True})[0] == 25
+    assert map_value('jazz', {**conf, 'default': 'config'})[0] == 'config'
+    with pytest.raises(DynPtyError):
+        validate({'enabled': True, 'url': 'file:///etc/passwd'})
+
+
+def test_dynpty_poll_sets_pty_on_air(tmp_path):
+    import http.server
+    import json as _json
+    import threading
+    from odr_mux.dynpty import DynPty, validate
+    body = {'show': {'genre': 'sport'}}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            b = _json.dumps(body).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(b)
+
+        def log_message(self, *a):
+            pass
+    srv = http.server.HTTPServer(('127.0.0.1', 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    class RC(_FakeRC):
+        pty = '10'
+
+        def _run(self):  # answer 'get' with the current pty
+            while True:
+                try:
+                    c, _ = self.sock.accept()
+                except OSError:
+                    return
+                with c:
+                    c.sendall(b'banner\n> ')
+                    for line in c.makefile('rb'):
+                        line = line.decode().strip()
+                        if line == 'quit':
+                            break
+                        self.cmds.append(line)
+                        if line.startswith('get'):
+                            rep = self.pty
+                        else:
+                            if ' pty ' in line:
+                                self.pty = line.split()[-1]
+                            rep = 'ok'
+                        c.sendall(rep.encode() + b'> ')
+    rc = RC()
+    try:
+        ws, root = _live_ws(tmp_path, rc.port)
+        st = ws.live().stations()[0]
+        d = DynPty(ws, ws.cfg)
+        d.put(st['id'], validate({'enabled': True, 'url': f'http://127.0.0.1:{srv.server_port}/x', 'path': 'show.genre',
+                                  'rules': [{'match': 'sport', 'pty': 4}]}))
+        d.tick(wait=True)
+        assert d.status[st['id']]['pty'] == 4 and not d.status[st['id']]['error'], d.status
+        assert f"set {st['service_uid']} pty 4" in rc.cmds
+        n = len(rc.cmds)
+        d.tick(now=__import__('time').time() + 999, wait=True)      # same value: only a get, no set
+        assert not any(c.startswith('set') for c in rc.cmds[n:])
+    finally:
+        rc.close()
+        srv.shutdown()
+
+
+# ------------------------------------------------------------------ simple linking
+def test_simple_linking_generates_and_adopts():
+    from odr_mux import linkage
+    p = Project.load(MPBNL, MPBNL / 'conf.mux', [])
+    r = linkage.read(p)
+    assert {a['key'] for a in r['adoptable']} >= {'fi-dab-cfcb', '2491', '2492'}
+    linkage.adopt(p)
+    r = linkage.read(p)
+    assert not any(r['manual'].values()) and not r['adoptable']
+    assert r['muxes'][0]['eid'] == '0xCFCB' and r['muxes'][0]['channels'] == ['5A']
+    s1 = r['stations']['2491']
+    assert s1['lsn'] == '0x491' and s1['fm'][:2] == ['98.2', '97.4']
+    assert s1['dab'] == [{'eid': None, 'sid': 'C249', 'ecc': '0xE1'}]
+    # tick the other multiplex for station 2492, with its own SId there
+    linkage.set_station(p, '2492', {'fm': '94.6, 94.9', 'dab': [{'eid': '0xCFCB'}, {'eid': '0xCFCB', 'sid': '0xC250'}]})
+    s2 = linkage.read(p)['stations']['2492']
+    assert sorted((d['eid'], d['sid'] or '') for d in s2['dab']) == [('0xCFCB', ''), ('0xCFCB', 'C250')]
+    os_ = p.sec('other-services')
+    assert os_.child('mm-2492-2492').get('other_ensembles') == '0x2EA1,0xCFCB'   # own EId first: we carry it too
+    assert p.sec('linking').child('mm-2492').find('list.dab-c250').get('id') == '0xC250'
+    with pytest.raises(linkage.LinkError):
+        linkage.set_station(p, '2492', {'fm': '120.5'})
+    with pytest.raises(linkage.LinkError):
+        linkage.set_station(p, '2492', {'dab': [{'eid': '0x9999'}]})
+    # removing the multiplex drops it from the stations
+    linkage.set_muxes(p, [])
+    assert linkage.read(p)['stations']['2492']['dab'] == [{'eid': None, 'sid': 'C250', 'ecc': None}]
+    # SId change keeps the station's entries
+    links = linkage.read_stations(p)['2492']
+    p.service('srv-02').set('id', '0x2500')
+    linkage.move_station(p, '2492', '2500', links)
+    assert p.sec('linking').child('mm-2500') and not p.sec('linking').child('mm-2492')
+    assert p.sec('frequency_information').child('mm-fm-2500').get('pi_code') == '0x2492'
+    if _DABMUX:
+        from odr_mux.validate import check_with_dabmux
+        v = check_with_dabmux(p.mux.dumps(), _DABMUX)
+        assert v['ok'], v
+
+
+
+def test_patched_mux_takes_structural_changes_live(tmp_path):
+    rc = _FakeRC(reconfigure='ok')
+    try:
+        ws, root = _live_ws(tmp_path, rc.port)
+        sc = ws.live().subchannels()[0].key
+        ws.edit(lambda p: p.subchannel(sc).set('bitrate', '48'), 'test', 'bitrate')
+        plan = ws.live_plan()
+        assert plan['live'] and plan['mode'] == 'reconfigure', plan
+        r = ws.apply('test')
+        assert r['ok'] and r['live'], r
+        assert 'set mux reconfigure 1' in rc.cmds
+        # outputs / general still need a restart
+        ws.edit(lambda p: p.sec('general').set('tist', 'true'), 'test', 'tist')
+        plan = ws.live_plan()
+        assert not plan['live'] and 'general' in plan['why']
+    finally:
+        rc.close()
+
+
+def test_rejected_reconfiguration_restarts(tmp_path):
+    rc = _FakeRC(reconfigure='rejected: total size 900 CU exceeds 864')
+    try:
+        ws, root = _live_ws(tmp_path, rc.port)
+        sc = ws.live().subchannels()[0].key
+        ws.edit(lambda p: p.subchannel(sc).set('bitrate', '48'), 'test', 'bitrate')
+        r = ws.apply('test')
+        assert not r['live'] and any('restarting it instead' in l for l in r['log']), r['log']
+    finally:
+        rc.close()
+
+
+def test_station_off_air_and_back_keeps_everything():
+    from odr_mux import linkage
+    p = Project.load(MPBNL, MPBNL / 'conf.mux', [])
+    before_ids = p.effective_subch_ids()
+    n, cu = len(p.stations()), p.cu_used()
+    linkage.adopt(p)
+    ops.take_off_air(p, '2491', 'today')
+    assert len(p.stations()) == n - 1 and p.cu_used() < cu
+    assert [s['id'] for s in ops.offair_stations(p)] == ['2491']
+    assert p.sec('linking').child('mm-2491') is None                # its linkage set went with it
+    after = p.effective_subch_ids()
+    assert all(after[k] == v for k, v in before_ids.items() if k in after)   # nobody else renumbered
+    with pytest.raises(ops.OpError):
+        ops.take_off_air(p, '2491')
+    ops.put_on_air(p, '2491')
+    assert len(p.stations()) == n and p.cu_used() == cu and not ops.offair_stations(p)
+    assert p.effective_subch_ids()['sub-01'] == before_ids['sub-01']
+    assert p.sec('linking').child('mm-2491') is not None
+    assert p.sec(ops.OFFAIR) is None
+    # two off air, back in either order: everything is where it was
+    order = lambda q: [[n.key for n in q.sec(x).children] for x in ('services', 'subchannels', 'components')]
+    ref = order(p)
+    for first, second in (('2491', '2495'), ('2495', '2491')):
+        ops.take_off_air(p, '2491')
+        ops.take_off_air(p, '2495')
+        ops.put_on_air(p, first)
+        ops.put_on_air(p, second)
+        assert order(p) == ref
+    assert ops.POS not in p.mux.dumps()
+    if _DABMUX:
+        from odr_mux.validate import check_with_dabmux
+        assert check_with_dabmux(p.mux.dumps(), _DABMUX)['ok']
+
+
+def test_scheduler_rename_window_and_regional_split(tmp_path):
+    from datetime import datetime
+    from odr_mux import scheduler as sm
+    rc = _FakeRC()
+    try:
+        ws, root = _live_ws(tmp_path, rc.port)
+        sts = [s for s in ws.live().stations() if s['kind'] != 'data']
+        a, b = sts[0], sts[1]
+        sch = sm.Scheduler(ws, ws.cfg)
+        with pytest.raises(sm.ScheduleError):
+            sch.create({'name': 'x', 'repeat': 'weekly', 'days': [], 'start': '10:00', 'actions': []})
+        ev = sch.create({'name': 'Evening name', 'repeat': 'weekly', 'days': [0, 1, 2, 3, 4], 'start': '18:00',
+                         'end': '20:00', 'actions': [{'type': 'label', 'station': a['id'], 'label': 'Evening Show'},
+                                                     {'type': 'pty', 'station': a['id'], 'pty': 7}]},
+                         now=datetime(2026, 12, 14, 12, 0))
+        # a user's unapplied change must be left alone, and must not undo the scheduled one
+        ws.edit(lambda p: p.service(b['service_uid']).set('label', 'Draft Label'), 'u', 'draft')
+        mon = datetime(2026, 12, 14, 17, 59)          # a Monday
+        sch.tick(mon)
+        assert ws.live().station(a['id'])['label'] == a['label']
+        sch.tick(datetime(2026, 12, 14, 18, 0, 30))
+        live = ws.live()
+        assert live.station(a['id'])['label'] == 'Evening Show'
+        assert live.service(a['service_uid']).get('pty') == '7'
+        assert live.station(b['id'])['label'] == b['label']            # draft not applied early
+        assert ws.has_draft()
+        d = ws.draft()
+        assert d.station(b['id'])['label'] == 'Draft Label' and d.station(a['id'])['label'] == 'Evening Show'
+        assert f'set {a["service_uid"]} label Evening Show,Evening ' in rc.cmds or \
+            any(c.startswith(f'set {a["service_uid"]} label Evening Show') for c in rc.cmds)
+        ov = sch.overview(datetime(2026, 12, 14, 19, 0))
+        assert ov['events'][0]['active']
+        sch.tick(datetime(2026, 12, 14, 19, 0))                       # still inside: nothing
+        sch.tick(datetime(2026, 12, 14, 20, 0, 5))
+        live = ws.live()
+        assert live.station(a['id'])['label'] == a['label']
+        assert live.service(a['service_uid']).get('pty') == (a['service'] or {}).get('pty')
+        assert ws.draft().station(a['id'])['label'] == a['label']      # draft follows the revert
+        assert not sch.overview()['events'][0]['active']
+        sch.tick(datetime(2026, 12, 14, 20, 30))                      # same day: does not run again
+        assert not [h for h in sch.overview()['history'] if h['phase'] == 'missed']
+        assert ws.live().station(a['id'])['label'] == a['label']
+        # a start the manager slept through without an end window is marked missed, not run late
+        ev2 = sch.create({'name': 'once', 'repeat': 'once', 'date': '2026-12-15', 'start': '09:00',
+                          'actions': [{'type': 'label', 'station': a['id'], 'label': 'Late'}]},
+                         now=datetime(2026, 12, 14, 21, 0))
+        sch.tick(datetime(2026, 12, 15, 11, 0))
+        assert ws.live().station(a['id'])['label'] == a['label']
+        assert sch.overview()['history'][0]['phase'] == 'missed'
+        ws.discard()
+
+        # regional split: B goes off air (prepared), then at the split time A drops its bitrate and
+        # B comes back on air; at the end it is put back as it was
+        def prep(p):
+            for k in (b['id'], '2509', '2503'):         # the fixture mux is over-full: make room
+                ops.take_off_air(p, k, 'prep')
+        ws.edit(prep, 'u', 'prep')
+        ws.apply('u')
+        cu_before = ws.live().cu_used()
+        split = sch.create({'name': 'Regional', 'repeat': 'once', 'date': '2026-12-16', 'start': '07:00',
+                            'end': '09:00', 'actions': [{'type': 'bitrate', 'station': a['id'], 'bitrate': 96},
+                                                        {'type': 'onair', 'station': b['id']}]},
+                            now=datetime(2026, 12, 15, 12, 0))
+        sch.tick(datetime(2026, 12, 16, 7, 1))
+        live = ws.live()
+        assert live.station(b['id']), sch.overview()['history'][0]['message']
+        assert live.station(a['id'])['bitrate'] == 96
+        sch.tick(datetime(2026, 12, 16, 9, 0))
+        live = ws.live()
+        assert live.station(b['id']) is None and b['id'] in [o['id'] for o in ops.offair_stations(live)], sch.overview()['history'][:1]
+        assert live.station(a['id'])['bitrate'] == 128
+        assert live.cu_used() == cu_before
+        # deleting a running event puts things back first
+        sch.start_now(split['id'], now=datetime(2026, 12, 16, 8, 0))
+        assert sch.overview()['events'][0]['active']
+        assert ws.live().station(b['id'])
+        assert sch.delete(split['id'])['ok']
+        assert ws.live().station(b['id']) is None and sch.event(split['id']) is None
+        # a change the checks refuse is not written
+        sch.precheck = lambda p: 'refused for the test'
+        ev3 = sch.create({'name': 'bad', 'repeat': 'once', 'date': '2026-12-17', 'start': '10:00',
+                          'actions': [{'type': 'label', 'station': a['id'], 'label': 'Nope'}]},
+                         now=datetime(2026, 12, 15, 12, 0))
+        r = sch.start_now(ev3['id'])
+        assert not r['ok'] and ws.live().station(a['id'])['label'] == a['label']
+    finally:
+        rc.close()

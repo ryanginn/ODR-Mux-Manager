@@ -24,11 +24,17 @@ if [ -z "$action" ]; then
     action=check
     # never follow a symlink or read anything but a small regular file
     if [ -f "$REQ" ] && [ ! -L "$REQ" ]; then
-        [ "$(head -c 16 "$REQ" | tr -cd 'a-z')" = apply ] && action=apply
+        req=$(head -c 32 "$REQ" | tr -cd 'a-z-')
+        case "$req" in apply|dabmux-status|dabmux-build|dabmux-latest|dabmux-rollback|dabmux-auto) action=$req ;; esac
     fi
     rm -f "$REQ"
 fi
-case "$action" in check|apply) ;; *) echo "usage: $0 [check|apply]" >&2; exit 2 ;; esac
+case "$action" in
+    check|apply) ;;
+    # odr-dabmux builds are handled by their own script (fixed actions only, nothing from the request)
+    dabmux-status|dabmux-build|dabmux-latest|dabmux-rollback|dabmux-auto) exec /usr/local/sbin/odr-mux-manager-dabmux "${action#dabmux-}" ;;
+    *) echo "usage: $0 [check|apply|dabmux-status|dabmux-build|dabmux-latest|dabmux-rollback|dabmux-auto]" >&2; exit 2 ;;
+esac
 
 conf() { sed -n "s/^$1=//p" "$CONF" 2>/dev/null | head -n 1; }
 REPO_URL=$(conf REPO_URL)

@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from .config import atomic_write
+from . import livectl
 from .project import Project
 from .secrets import mask_text
 from .supervisor_rpc import Supervisor
@@ -148,6 +149,46 @@ class Workspace:
             out.append({'path': path, 'diff': udiff, 'new': not a})
         return out
 
+    # ---------------------------------------------------------------- live changes
+    def live_plan(self, live: Optional[Project] = None, draft: Optional[Project] = None) -> dict:
+        """How Apply will put the draft on air: a live change over the remote control, or a restart."""
+        live = live or self.live()
+        draft = draft or self.draft()
+        lt, dt = live.texts(), draft.texts()
+        if lt['mux'] == dt['mux']:
+            return {'mux_changed': False, 'live': False, 'commands': [], 'changes': [], 'why': ''}
+        fs = [op for op in (self._draft or {}).get('fs', [])]
+        plan = livectl.live_plan(live, draft, sups_changed=lt['sups'] != dt['sups'], fs_ops=bool(fs))
+        plan['mux_changed'] = True
+        if plan['live'] and not self.cfg.get('live_apply', True):
+            plan.update(live=False, why='live changes are turned off in Settings')
+        rc = livectl.RemoteControl.from_project(live, self.cfg)
+        if plan['live'] and rc is None:
+            plan.update(live=False, why='the mux config has no remotecontrol section (telnetport / zmqendpoint)')
+        plan['mode'] = 'rc' if plan['live'] else 'restart'
+        if not plan['live'] and rc is not None and self.cfg.get('live_apply', True):
+            ok, why = livectl.reconfigure_check(live, draft)
+            if ok:
+                try:
+                    has = rc.features().get('reconfigure')
+                except Exception:
+                    has = False
+                if has:
+                    plan.update(live=True, mode='reconfigure', commands=[('mux', 'reconfigure', 1)],
+                                changes=['the running odr-dabmux loads the new config (no restart)'], why='')
+                else:
+                    plan['why'] += '; the running odr-dabmux has no live reconfiguration (Settings → odr-dabmux)'
+            else:
+                plan['why'] += f'; {why}' if plan['why'] else why
+        return plan
+
+    def send_live(self, project: Project, commands) -> List[str]:
+        rc = livectl.RemoteControl.from_project(project, self.cfg)
+        if rc is None:
+            raise livectl.RCError('no remote control configured')
+        rc.set_many(commands)
+        return [f'live: set {m} {p} {v}' for m, p, v in commands]
+
     # ---------------------------------------------------------------- apply
     def step(self, text: str):
         now = time.time()
@@ -171,6 +212,7 @@ class Workspace:
             live = self.live()
             draft = self.draft()
             lt, dt = live.texts(), draft.texts()
+            plan = self.live_plan(live, draft) if self.cfg.get('run_commands', True) else None
             stamp = time.strftime('%Y%m%d-%H%M%S')
             bdir = self.backup_dir / stamp
             n = 1
@@ -224,16 +266,106 @@ class Workspace:
             self._save_draft()
             # 4. reload processes
             ok, msg = True, 'Applied.'
+            live_done = False
+            if plan and plan.get('live') and plan.get('mode') == 'reconfigure':
+                # encoders first (new stations' encoders start), then the multiplexer switches over
+                if sup_changed and self.cfg.get('supervisor_reload') != 'restart':
+                    self.step('Reloading supervisor: changed encoders restart')
+                    try:
+                        log += self.supervisor().update()
+                    except Exception as e:
+                        log.append(f'supervisor reload failed: {e}')
+                    sup_changed = False
+                if not sup_changed:
+                    self.step('odr-dabmux loads the new config (no restart)')
+                    rc = livectl.RemoteControl.from_project(live, self.cfg)
+                    try:
+                        res = livectl.wait_reconfigure(rc)
+                    except Exception as e:
+                        res = f'rejected: {e}'
+                    if res == 'ok':
+                        log.append('odr-dabmux switched to the new config without restarting')
+                        live_done, mux_changed = True, False
+                        msg = 'Applied live: odr-dabmux switched over without restarting.'
+                    elif res.startswith('failed'):
+                        log.append(f'odr-dabmux could not switch over ({res}); it restarts with the new config')
+                    else:
+                        log.append(f'odr-dabmux did not take the new config live ({res}); restarting it instead')
+            elif plan and plan.get('live'):
+                self.step('Changing it on air (no restart)')
+                try:
+                    log += self.send_live(Project.from_texts(live.root, live.mux_path, dt, settings=self.settings()),
+                                          plan['commands'])
+                    log.append('odr-dabmux was not restarted: ' + ('; '.join(plan['changes']) or 'nothing to change on air'))
+                    live_done, mux_changed = True, False
+                    msg = 'Applied live, without restarting odr-dabmux.'
+                except Exception as e:
+                    log.append(f'live change failed ({e}); restarting odr-dabmux instead')
             if self.cfg.get('run_commands', True):
                 try:
-                    log += self.reload(sup_changed, mux_changed, live)
+                    if not live_done or sup_changed:
+                        log += self.reload(sup_changed, mux_changed, live)
                 except Exception as e:
                     ok, msg = False, f'Files were written, but reloading failed: {e}'
                     log.append(msg)
             else:
                 log.append('command execution is disabled in settings: restart encoders/odr-dabmux yourself')
             return {'ok': ok, 'message': msg, 'backup': bdir.name, 'log': log, 'stopped': stop_ops,
-                    'mux_changed': mux_changed}
+                    'mux_changed': mux_changed, 'live': live_done}
+
+    def apply_change(self, fn, user: str = 'scheduler', summary: str = '', precheck=None) -> dict:
+        """Apply one change on its own, leaving any unapplied draft alone.
+
+        fn(project) changes the project as ops do. The draft a user is working on is set aside, the
+        change goes on air from the live files, and then the same change is made to the draft too,
+        so it neither gets applied early nor undoes the change on its next Apply. precheck(project)
+        may return an error text to refuse the change before anything is written.
+        """
+        with self.lock:
+            if self.progress.get('running'):
+                return {'ok': False, 'message': 'An Apply or rollback is running.', 'log': []}
+            stash = self._draft
+            self._draft = None
+            res = {'ok': False, 'message': 'not applied', 'log': []}
+            try:
+                self.edit(fn, user, summary)
+                if self._draft is None:
+                    res = {'ok': True, 'message': 'Already as scheduled: nothing to change.', 'log': [], 'live': True}
+                else:
+                    err = precheck(self.draft()) if precheck else None
+                    if err:
+                        self._draft = None
+                        res = {'ok': False, 'message': err, 'log': []}
+                    else:
+                        self.begin('scheduled change')
+                        try:
+                            res = self.apply(user)
+                        finally:
+                            self.end()
+            except Exception as e:
+                self._draft = None
+                res = {'ok': False, 'message': str(e), 'log': []}
+            finally:
+                if stash is not None:
+                    if res.get('ok'):
+                        try:
+                            p = Project.from_texts(self.cfg['project_root'], self.cfg['mux_path'], stash['texts'],
+                                                   settings=self.settings())
+                            fn(p)
+                            stash['texts'] = p.texts()
+                        except Exception as e:
+                            res.setdefault('log', []).append(f'the unapplied changes could not take this change too: {e}')
+                        try:
+                            stash['base'] = _hash_texts(self.live().texts())
+                        except Exception:
+                            pass
+                        stash.setdefault('log', []).append({'ts': time.time(), 'user': user,
+                                                            'summary': f'{summary} (already on air)'})
+                    self._draft = stash
+                    if not stash.get('fs') and self._is_noop(stash['texts']):
+                        self._draft = None
+                    self._save_draft()
+            return res
 
     def reload(self, sup_changed: bool, mux_changed: bool, live: Optional[Project] = None) -> List[str]:
         log = []

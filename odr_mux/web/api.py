@@ -1,6 +1,7 @@
 """JSON API."""
 from __future__ import annotations
 
+import json
 import os
 import re
 import stat
@@ -13,8 +14,9 @@ from .. import __version__, capabilities, checker, config as cfgmod, db, ops, re
 from ..cu import TOTAL_CU, UEP_TABLE, MP2_BITRATES_48K, MP2_BITRATES_24K
 from ..encoders import Args
 from ..infofile import parse_int
+from .. import linkage
 from ..project import Project, merge_json, find_mux_files, find_supervisor_files
-from ..secrets import mask, has_secret
+from ..secrets import mask, has_secret, unmask
 from . import (ApiError, COOKIE, ROLES, allowed_stations, audit, client_ip, current_user, is_editor, is_viewer,
                json_body, require)
 
@@ -362,7 +364,21 @@ def list_stations():
     reveal = current_user()['role'] == 'admin' and request.args.get('reveal') == '1'
     return jsonify(stations=[_station_public(s, current_user(), reveal) for s in p.stations()],
                    orphans=p.orphan_services(), cu_used=p.cu_used(), cu_total=TOTAL_CU,
-                   draft=ws().draft_info())
+                   draft=ws().draft_info(), offair=ops.offair_stations(p))
+
+
+@bp.post('/api/stations/<sid>/offair')
+@require('editor')
+def station_offair(sid):
+    _edit(lambda p: ops.take_off_air(p, sid, time.strftime('%Y-%m-%d %H:%M')), f'station {sid}: take off air')
+    return jsonify(ok=True)
+
+
+@bp.post('/api/stations/<sid>/onair')
+@require('editor')
+def station_onair(sid):
+    _edit(lambda p: ops.put_on_air(p, sid), f'station {sid}: put on air')
+    return jsonify(ok=True)
 
 
 @bp.get('/api/stations/<sid>')
@@ -390,8 +406,251 @@ def get_station(sid):
 @require('editor')
 def put_station(sid):
     data = json_body()
-    _edit(lambda p: ops.update_station(p, sid, data), f'edit station {sid}')
-    return get_station(data.get('service', {}).get('id') and _norm_sid(data['service']['id']) or sid)
+    new = data.get('service', {}).get('id') and _norm_sid(data['service']['id']) or sid
+
+    def fn(p):
+        links = linkage.read_stations(p).get(sid)
+        res = ops.update_station(p, sid, data)
+        try:
+            linkage.move_station(p, sid, new, links)
+        except linkage.LinkError as e:
+            raise ApiError(f'Linking: {e}')
+        return res
+    _edit(fn, f'edit station {sid}')
+    if new != sid and dyn():
+        dyn().rename(sid, new)
+    return get_station(new)
+
+
+# ---------------------------------------------------------------- simple linking
+def _other_mux_labels() -> dict:
+    try:
+        return json.loads((Path(cfg()['state_dir']) / 'other_muxes.json').read_text())
+    except (FileNotFoundError, ValueError, KeyError):
+        return {}
+
+
+@bp.get('/api/linkage')
+@require('viewer')
+def get_linkage():
+    _need_project()
+    r = linkage.read(ws().draft())
+    labels = _other_mux_labels()
+    for m in r['muxes']:
+        m['label'] = labels.get(m['eid'], '')
+    r['channels'] = [c for c, _ in linkage.DAB_CHANNELS]
+    return jsonify(r)
+
+
+@bp.put('/api/linkage/muxes')
+@require('editor')
+def put_linkage_muxes():
+    _need_project()
+    muxes = json_body().get('muxes') or []
+    if not isinstance(muxes, list) or len(muxes) > 64:
+        raise ApiError('Send a list of up to 64 multiplexes.')
+
+    def fn(p):
+        try:
+            linkage.set_muxes(p, muxes)
+        except linkage.LinkError as e:
+            raise ApiError(str(e))
+        return []
+    _edit(fn, 'edit other multiplexes')
+    labels = {}
+    for m in muxes:
+        n = linkage._hx(m.get('eid'))
+        if n is not None:
+            labels[f'0x{n:04X}'] = str(m.get('label') or '')[:40]
+    from ..config import atomic_write
+    atomic_write(Path(cfg()['state_dir']) / 'other_muxes.json', json.dumps(labels), mode=0o640)
+    return get_linkage()
+
+
+@bp.post('/api/linkage/adopt')
+@require('editor')
+def adopt_linkage():
+    _need_project()
+    out = {}
+
+    def fn(p):
+        try:
+            out['done'] = linkage.adopt(p)
+        except linkage.LinkError as e:
+            raise ApiError(str(e))
+        return []
+    _edit(fn, 'convert linking to the simple editor')
+    r = get_linkage().get_json()
+    r['converted'] = out.get('done', [])
+    return jsonify(r)
+
+
+@bp.put('/api/stations/<sid>/linkage')
+@require('editor')
+def put_station_linkage(sid):
+    _need_project()
+    data = json_body()
+
+    def fn(p):
+        try:
+            linkage.set_station(p, sid, data)
+        except linkage.LinkError as e:
+            raise ApiError(str(e))
+        return []
+    _edit(fn, f'station {sid}: linking')
+    return get_linkage()
+
+
+# ---------------------------------------------------------------- dynamic PTY
+def dyn():
+    return current_app.config.get('DYNPTY')
+
+
+@bp.get('/api/stations/<sid>/dynpty')
+@require('viewer')
+def get_dynpty(sid):
+    from ..dynpty import PTY_NAMES
+    d = dyn()
+    conf = d.get(sid) if d else None
+    return jsonify(config=conf or {'enabled': False, 'url': '', 'path': '', 'rules': [], 'numbers': False,
+                                    'default': 'config', 'interval': 30},
+                   status=(d.status.get(sid) if d else None), names=PTY_NAMES)
+
+
+@bp.put('/api/stations/<sid>/dynpty')
+@require('editor')
+def put_dynpty(sid):
+    from ..dynpty import DynPtyError, validate
+    if not dyn():
+        raise ApiError('Dynamic PTY is not available.')
+    if ws().live().station(sid) is None and ws().draft().station(sid) is None:
+        raise ApiError('Station not found.', 404)
+    try:
+        conf = validate(json_body())
+    except DynPtyError as e:
+        raise ApiError(str(e))
+    dyn().put(sid, conf)
+    audit('station.dynpty', sid, {'enabled': conf['enabled'], 'url': conf['url']})
+    return get_dynpty(sid)
+
+
+@bp.post('/api/stations/<sid>/dynpty/test')
+@require('editor')
+def test_dynpty(sid):
+    from ..dynpty import DynPtyError, PTY_NAMES, evaluate, validate
+    try:
+        conf = validate({**json_body(), 'enabled': True})
+        r = evaluate(conf)
+    except DynPtyError as e:
+        return jsonify(ok=False, error=str(e))
+    pty = r['pty']
+    if pty == 'config':
+        st = ws().live().station(sid)
+        svc = st and st.get('service') or {}
+        pty = parse_int(svc.get('pty'), 0)
+    return jsonify(ok=True, value=r['value'], why=r['why'], pty=pty,
+                   name=PTY_NAMES[pty] if isinstance(pty, int) else None)
+
+
+# ===================================================================== scheduler
+def sched():
+    return current_app.config.get('SCHEDULER')
+
+
+def _sched_public(ev: dict) -> dict:
+    ev = dict(ev)
+    ev['actions'] = [{**a, 'input': mask(a['input'])} if a.get('input') else a for a in ev.get('actions', [])]
+    return ev
+
+
+def _sched_body(old: dict | None) -> dict:
+    body = json_body()
+    olds = [a for a in (old or {}).get('actions', []) if a.get('input')]
+    for a in body.get('actions') or []:
+        if a.get('input'):
+            prev = next((o['input'] for o in olds if o['station'] == a.get('station')), None)
+            a['input'] = unmask(a['input'], prev) if prev else a['input']
+    return body
+
+
+@bp.get('/api/schedule')
+@require('viewer')
+def get_schedule():
+    from ..dynpty import PTY_NAMES
+    if not sched():
+        raise ApiError('The scheduler is not available.')
+    out = sched().overview()
+    out['events'] = [_sched_public(e) for e in out['events']]
+    stations = []
+    if ws().configured:
+        p = ws().live()
+        stations = [{'id': s['id'], 'label': s['label'], 'shortlabel': s.get('shortlabel'), 'bitrate': s['bitrate'],
+                     'pty': parse_int((s['service'] or {}).get('pty'), 0), 'local': s['feed'] == 'local',
+                     'input': mask((s.get('encoder') or {}).get('input') or ''), 'offair': False}
+                    for s in p.stations() if s['kind'] != 'data']
+        stations += [{'id': o['id'], 'label': o['label'], 'bitrate': o['bitrate'], 'offair': True}
+                     for o in ops.offair_stations(p)]
+        out['cu_used'], out['cu_total'] = p.cu_used(), TOTAL_CU
+    out['stations'] = stations
+    out['pty_names'] = PTY_NAMES
+    out['dynpty'] = sorted(k for k, c in (dyn().configs() if dyn() else {}).items() if c.get('enabled'))
+    return jsonify(out)
+
+
+@bp.post('/api/schedule')
+@require('editor')
+def create_schedule():
+    from ..scheduler import ScheduleError
+    try:
+        ev = sched().create(_sched_body(None), current_user()['username'])
+    except ScheduleError as e:
+        raise ApiError(str(e))
+    audit('schedule.create', ev['name'])
+    return jsonify(ok=True, id=ev['id'])
+
+
+@bp.put('/api/schedule/<eid>')
+@require('editor')
+def update_schedule(eid):
+    from ..scheduler import ScheduleError
+    try:
+        ev = sched().update(eid, _sched_body(sched().event(eid)))
+    except ScheduleError as e:
+        raise ApiError(str(e))
+    audit('schedule.update', ev['name'])
+    return jsonify(ok=True)
+
+
+@bp.delete('/api/schedule/<eid>')
+@require('editor')
+def delete_schedule(eid):
+    ev = sched().event(eid)
+    if not ev:
+        raise ApiError('No such event.', 404)
+    res = sched().delete(eid, current_user()['username'])
+    if not res.get('written', res.get('ok')):
+        raise ApiError(f'Could not put back what the event changed, so it was kept: {res.get("message")}')
+    audit('schedule.delete', ev['name'])
+    return jsonify(ok=True)
+
+
+@bp.post('/api/schedule/<eid>/<action>')
+@require('editor')
+def run_schedule(eid, action):
+    from ..scheduler import ScheduleError
+    ev = sched().event(eid)
+    if not ev or action not in ('start', 'end'):
+        raise ApiError('No such event.', 404)
+    try:
+        res = (sched().start_now(eid, current_user()['username']) if action == 'start'
+               else sched().end_now(eid, current_user()['username']))
+    except ScheduleError as e:
+        raise ApiError(str(e))
+    audit(f'schedule.{action}', ev['name'], {'ok': res.get('ok'), 'message': res.get('message')})
+    if mon():
+        mon()._project_cache = (0, None)
+    return jsonify(ok=bool(res.get('ok')), message=res.get('message', ''), live=bool(res.get('live')),
+                   log=res.get('log', []))
 
 
 def _norm_sid(v):
@@ -691,6 +950,12 @@ def get_draft():
     _need_project()
     info = ws().draft_info()
     info['diff'] = ws().diff() if info['pending'] else []
+    if info['pending']:
+        try:
+            plan = ws().live_plan()
+            info['plan'] = {k: plan.get(k) for k in ('mux_changed', 'live', 'mode', 'changes', 'why')}
+        except Exception as e:  # never let the preview break the page
+            info['plan'] = {'mux_changed': True, 'live': False, 'changes': [], 'why': str(e)}
     return jsonify(info)
 
 
@@ -1023,7 +1288,7 @@ def audit_log():
 
 
 # ===================================================================== settings / network
-SETTING_KEYS = {'validate_with_dabmux': bool, 'supervisor_socket': str, 'supervisorctl': str, 'supervisor_conf': str, 'dabmux_restart': str,
+SETTING_KEYS = {'validate_with_dabmux': bool, 'live_apply': bool, 'dabmux_rc': str, 'supervisor_socket': str, 'supervisorctl': str, 'supervisor_conf': str, 'dabmux_restart': str,
                 'supervisor_reload': str, 'supervisor_restart_cmd': str, 'supervisor_sudo': str,
                 'run_commands': bool, 'levels_source': str, 'dabmux_mgmt': str, 'onair_edi': str,
                 'silence_db': float, 'silence_secs': float, 'check_fs': bool, 'stats_dir': str,
@@ -1064,6 +1329,8 @@ def put_settings():
         raise ApiError('levels_source must be dabmux, stats or both.')
     if c.get('dabmux_restart') and not re.match(r'^(auto|none|supervisor:\S+|systemd:\S+|command:.+)$', c['dabmux_restart']):
         raise ApiError('dabmux restart must be auto, none, supervisor:<program>, systemd:<unit> or command:<cmd>.')
+    if c.get('dabmux_rc') and not re.match(r'^(\d{1,5}|tcp://[A-Za-z0-9.\-\[\]:]+:\d{1,5})$', c['dabmux_rc']):
+        raise ApiError('odr-dabmux remote control must be a telnet port or tcp://host:port.')
     cfgmod.save(c)
     capabilities.invalidate()
     audit('settings.update', '', {k: data[k] for k in data if k in SETTING_KEYS and k != 'tool_paths'})
@@ -1182,3 +1449,66 @@ def request_update():
         f.write(action + '\n')
     audit('update.' + action)
     return jsonify(ok=True)
+
+
+# ===================================================================== patched odr-dabmux
+DABMUX_STATUS = '/var/lib/odr-mux-manager-update/dabmux.json'
+
+
+def _rc_features():
+    """What the running odr-dabmux can do live (None when it cannot be reached)."""
+    from ..livectl import RCError, RemoteControl
+    try:
+        rc = RemoteControl.from_project(ws().live(), cfg())
+        if rc is None:
+            return {'reachable': False, 'why': 'no remotecontrol section in the mux config'}
+        f = rc.features()
+        f.pop('modules', None)
+        f['reachable'] = True
+        return f
+    except (RCError, OSError, RuntimeError) as e:
+        return {'reachable': False, 'why': str(e)}
+
+
+@bp.get('/api/dabmux')
+@require('admin')
+def dabmux_status():
+    st = None
+    raw = _read(DABMUX_STATUS)
+    if raw:
+        try:
+            st = json.loads(raw)
+        except ValueError:
+            st = None
+    pending = (_read(os.path.join(cfg()['state_dir'], 'update-request')) or '').strip()
+    return jsonify(status=st, pending=pending.startswith('dabmux-') and pending, running=_rc_features() if ws().configured else None,
+                   log=(_read('/var/lib/odr-mux-manager-update/dabmux-build.log', 1 << 20) or '')[-6000:])
+
+
+@bp.post('/api/dabmux')
+@require('admin')
+def dabmux_request():
+    action = json_body().get('action')
+    if action not in ('status', 'build', 'latest', 'rollback'):
+        raise ApiError('action must be status, build, latest or rollback.')
+    if not os.path.exists('/usr/local/sbin/odr-mux-manager-dabmux'):
+        raise ApiError('The odr-dabmux builder is not installed: run the installer again (sudo ./install.sh).', 409)
+    path = os.path.join(cfg()['state_dir'], 'update-request')
+    if os.path.exists(path):
+        raise ApiError('Another update or build is waiting to run.', 409)
+    with open(path, 'w') as f:
+        f.write('dabmux-' + action + '\n')
+    audit('dabmux.' + action)
+    return jsonify(ok=True)
+
+
+@bp.post('/api/dabmux/restart')
+@require('admin')
+def dabmux_restart():
+    _need_project()
+    try:
+        log = ws().restart_dabmux()
+    except Exception as e:
+        raise ApiError(f'Restart failed: {e}')
+    audit('dabmux.restart')
+    return jsonify(ok=True, log=log)

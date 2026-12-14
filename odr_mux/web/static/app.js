@@ -51,6 +51,7 @@ const ICONS = {
   login: [["path", "M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4M10 17l5-5-5-5M15 12H3"]],
   braces: [["path", "M8 3H7a2 2 0 0 0-2 2v5a2 2 0 0 1-2 2 2 2 0 0 1 2 2v5c0 1.1.9 2 2 2h1M16 21h1a2 2 0 0 0 2-2v-5c0-1.1.9-2 2-2a2 2 0 0 1-2-2V5a2 2 0 0 0-2-2h-1"]],
   play: [["path", "M5 3l14 9-14 9V3z"]],
+  pause: [["rect", 6, 4, 4, 16, 1], ["rect", 14, 4, 4, 16, 1]],
   arrowDown: [["path", "M12 5v14M19 12l-7 7-7-7"]],
   volume: [["path", "M11 5 6 9H2v6h4l5 4V5zM19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07"]],
   server: [["rect", 2, 2, 20, 8, 2], ["rect", 2, 14, 20, 8, 2], ["path", "M6 6h.01M6 18h.01"]],
@@ -526,6 +527,7 @@ const NAV = [
   ["CONFIGURE", [
     ["linking", "Linking & FI", "link", isViewer],
     ["announcements", "Announcements", "alert", isViewer],
+    ["schedule", "Schedule", "clock", isViewer],
     ["data", "Data services", "database", isViewer],
     ["dmb", "DMB", "tv", isViewer],
     ["outputs", "Mux settings", "server", isViewer],
@@ -552,10 +554,9 @@ function renderShell() {
     nav.appendChild(h("div", { class: "nav-section" }, section));
     for (const [key, label, ic] of visible) nav.appendChild(h("a", { href: "#/" + key, "data-key": key }, icon(ic), h("span", null, label)));
   }
-  const monitor = h("div", { class: "monitor" });
   const shell = h("div", { class: "shell" + (S.collapsed ? " collapsed" : "") });
   const side = h("aside", { class: "side" }, brand(), nav,
-    h("div", { class: "side-foot" }, monitor,
+    h("div", { class: "side-foot" },
       h("div", { class: "user-card" },
         h("a", { class: "avatar", href: "#/account", title: "Account" }, initials(S.user.display_name || S.user.username)),
         h("div", { class: "who" }, h("b", { class: "ellipsis" }, S.user.display_name || S.user.username), h("span", null, ROLE_LABEL[S.user.role])),
@@ -572,7 +573,7 @@ function renderShell() {
     content);
   put(shell, side, main);
   app.appendChild(shell);
-  shellEls = { nav, monitor, crumbs, pending, content, shell };
+  shellEls = { nav, crumbs, pending, content, shell };
   side.addEventListener("click", (e) => { if (e.target.closest("a")) shell.classList.remove("mobile-nav"); });
   window.onhashchange = route;
   route();
@@ -635,7 +636,7 @@ function route() {
   const content = h("div", { class: "page" });
   trackDirty(content);
   clear(shellEls.content).appendChild(content);
-  const pages = { monitor: pageMonitor, stations: pageStations, ensemble: pageEnsemble, linking: pageLinking, announcements: pageAnnouncements,
+  const pages = { monitor: pageMonitor, stations: pageStations, ensemble: pageEnsemble, linking: pageLinking, announcements: pageAnnouncements, schedule: pageSchedule,
     data: pageData, dmb: pageDmb, outputs: pageOutputs, checks: pageChecks, changes: pageChanges, files: pageFiles,
     import: pageImport, users: pageUsers, settings: pageSettings, audit: pageAudit, account: pageAccount };
   let fn = pages[key] || pageMonitor;
@@ -1015,7 +1016,22 @@ async function pageStations(root, parts) {
     h("div", { class: "card" }, h("div", { class: "table-wrap" }, h("table", null,
       h("thead", null, h("tr", null, ["#", "Station", "Codec", "Protection", "CU", "Feed", "Port", "Tag", isEditor() ? "" : null].filter((x) => x !== null).map((x) => h("th", null, x)))), tbody))),
     d.orphans && d.orphans.length ? h("div", { class: "banner amber mt" }, icon("alert"), `Services without a component (not broadcast): ${d.orphans.join(", ")}`) : null,
-    data.length ? h("p", { class: "small muted mt" }, `${data.length} data service(s) are managed under `, h("a", { href: "#/data" }, "Data services"), ".") : null);
+    data.length ? h("p", { class: "small muted mt" }, `${data.length} data service(s) are managed under `, h("a", { href: "#/data" }, "Data services"), ".") : null,
+    offAirCard(d.offair || []));
+}
+
+function offAirCard(list) {
+  if (!list.length) return null;
+  return h("div", { class: "card mt" }, h("div", { class: "card-head" }, h("h2", null, "Off air"),
+      h("span", { class: "small muted" }, "Kept in the config, not broadcast. Put back on air to stage it again.")),
+    h("div", { class: "table-wrap" }, h("table", null,
+      h("thead", null, h("tr", null, ["Station", "SId", "Codec", "CU", "Since", isEditor() ? "" : null].filter((x) => x !== null).map((x) => h("th", null, x)))),
+      h("tbody", null, list.map((o) => h("tr", null,
+        h("td", null, h("b", null, o.label || o.id)), h("td", { class: "mono small" }, o.id),
+        h("td", null, `${o.type || ""} ${o.bitrate ? o.bitrate + "k" : ""}`), h("td", { class: "mono" }, o.cu), h("td", { class: "small muted" }, o.since || ""),
+        isEditor() ? h("td", { class: "nowrap" }, btn("Put on air", { icon: "play", onclick: async () => {
+          try { await api("POST", `/api/stations/${encodeURIComponent(o.id)}/onair`); toast("Staged. Apply under Changes to put it back on air.", "ok"); pokeStatus(); route(); } catch (e) { /* toasted */ }
+        } })) : null))))));
 }
 
 function inputOptions() {
@@ -1099,6 +1115,7 @@ async function stationDetail(root, id, tab) {
   const tabs = [["service", "Service", "radio"], ["audio", "Subchannel", "layers"]];
   if (s.kind === "audio") tabs.push(["encoder", "Encoder & feed", "volume"]);
   if (s.encoder && s.pad_program) tabs.push(["pad", "DLS & slides", "image"]);
+  if (s.service_uid && s.kind !== "data") tabs.push(["linking", "Linking", "link"]);
   tabs.push(["components", "Components", "braces"]);
   if (s.issues.length) tabs.push(["issues", `Issues (${s.issues.length})`, "alert"]);
   const tabBar = h("div", { class: "tabs" }, tabs.map(([k, l, ic]) => h("button", { class: k === tab ? "on" : "", onclick: () => { location.hash = `#/stations/${encodeURIComponent(id)}/${k}`; } }, icon(ic), l)));
@@ -1128,8 +1145,10 @@ async function stationDetail(root, id, tab) {
       h("h3", null, "Announcement support"), h("p", { class: "small muted" }, "Which announcement types this service takes part in (FIG 0/18), and in which clusters. Clusters are defined under Announcements."),
       h("div", { class: "check-grid" }, annBoxes.map((b) => b.el)), field("Clusters", clusters, { hint: "Comma separated cluster ids." }),
       footer(() => save({ service: { label: label.value, shortlabel: short.value, id: sid.value, ecc: ecc.value, pty: pty.value, "pty-sd": ptysd.value, language: lang.value,
-        announcements: { types: ANN.filter((a, i) => annBoxes[i].box.checked), clusters: clusters.value } } }))));
+        announcements: { types: ANN.filter((a, i) => annBoxes[i].box.checked), clusters: clusters.value } } }))),
+      s.service_uid ? dynPtyCard(id, ro) : null);
   }
+  if (tab === "linking") put(body, stationLinkCard(id, s, ro));
   if (tab === "audio") {
     const type = sc.type;
     const bitrate = inp(sc.bitrate, { type: "number", min: 8, max: 384, step: 8, disabled: ro });
@@ -1176,6 +1195,16 @@ async function stationDetail(root, id, tab) {
   if (tab === "issues") put(body, issueList(s.issues));
 
   const actions = h("div", { class: "row" });
+  if (isEditor() && s.kind !== "data") {
+    actions.appendChild(btn("Take off air", { cls: "ghost", icon: "pause", onclick: () => {
+      const m = modal({ title: `Take ${s.label || id} off air`, body: h("div", { class: "stack" },
+        h("p", null, "The station stops being broadcast but its service, component, subchannel, announcements and linking are kept in the config, so it can be put back on air from the Stations page."),
+        h("p", { class: "small muted" }, "Staged as a change: nothing happens on air until you Apply. With a patched odr-dabmux it goes off air without a restart.")),
+        foot: [btn("Cancel", { onclick: () => m.close() }), btn("Take off air", { cls: "primary", onclick: async () => {
+          try { await api("POST", `/api/stations/${encodeURIComponent(id)}/offair`); m.close(); toast("Staged. Apply under Changes.", "ok"); pokeStatus(); location.hash = "#/stations"; } catch (e) { /* toasted */ }
+        } })] });
+    } }));
+  }
   if (isEditor()) {
     actions.appendChild(btn("Remove station", { cls: "danger ghost", icon: "trash", onclick: async () => {
       location.hash = "#/stations";
@@ -1419,13 +1448,34 @@ async function pageLinking(root) {
     add: () => ({}),
     render: (k, o) => h("div", { class: "grid-2" }, field("SId", bind(o, "id", inp(o.id, { class: "mono", disabled: ro }))),
       field("Other ensembles (EIds, comma separated)", bind(o, "other_ensembles", inp(o.other_ensembles || "", { class: "mono", disabled: ro })))) });
-  put(root, h("div", { class: "page-head" }, h("div", null, h("h1", null, "Linking & frequency information"), h("p", null, "Tell receivers where else each service can be heard (FM, other DAB muxes)."))),
+  const L = await api("GET", "/api/linkage");
+  const stByKey = Object.fromEntries(st.stations.map((x) => [x.id, x]));
+  const linked = Object.entries(L.stations).filter(([k, v]) => (v.fm && v.fm.length) || (v.dab && v.dab.length) || v.pi);
+  const adopt = L.adoptable || [];
+  const muxName = (eid) => { const m = L.muxes.find((x) => x.eid === eid); return m && m.label ? m.label : eid; };
+  put(root, h("div", { class: "page-head" }, h("div", null, h("h1", null, "Linking & frequency information"), h("p", null, "Tell receivers where else each service can be heard (FM, other DAB muxes). Set it per station on the station's Linking tab."))),
+    adopt.length && !ro ? h("div", { class: "banner amber" }, icon("info"), h("div", { class: "grow" },
+      h("b", null, "Hand-made entries can move to the simple editor. "), "They are rewritten into the same information, under names starting with mm-:",
+      h("ul", { class: "small" }, adopt.map((a) => h("li", null, a.text)))),
+      btn("Convert", { cls: "primary", onclick: async () => { try { const r = await api("POST", "/api/linkage/adopt", {}); toast(`Converted ${r.converted.length} entr${r.converted.length === 1 ? "y" : "ies"}. Review under Changes, then Apply.`, "ok"); pokeStatus(); route(); } catch (e) { /* toasted */ } } })) : null,
+    otherMuxCard(L, ro),
+    h("div", { class: "section-gap" }), h("h2", null, "Stations"),
+    h("div", { class: "card" }, h("div", { class: "table-wrap" }, h("table", null,
+      h("thead", null, h("tr", null, h("th", null, "Station"), h("th", null, "FM"), h("th", null, "Also on"), h("th", null, "LSN"))),
+      h("tbody", null, linked.length ? linked.map(([k, v]) => h("tr", { class: "click", onclick: () => { location.hash = `#/stations/${k}/linking`; } },
+        h("td", null, (stByKey[k] || {}).label || k), h("td", { class: "small mono" }, v.fm.length ? `${v.pi || ""} · ${v.fm.join(" ")}` : "—"),
+        h("td", { class: "small" }, v.dab.length ? v.dab.map((x) => x.eid ? muxName(x.eid) + (x.sid ? ` (${x.sid})` : "") : `SId ${x.sid}`).join(", ") : "—"),
+        h("td", { class: "mono small" }, v.lsn || ""))) :
+        h("tr", null, h("td", { colspan: 4, class: "muted" }, "No station has linking yet. Open a station → Linking.")))))),
+    h("div", { class: "section-gap" }),
+    h("details", { class: "advanced" }, h("summary", null, h("b", null, "Advanced: all entries as written to the mux file")),
+    h("p", { class: "small muted" }, "Entries named mm-… are written by the simple editor above and on the stations' Linking tabs; edits to them here are overwritten the next time those are saved."),
     h("h2", null, "Service linking (FIG 0/6)"), linkEditor,
     ro ? null : h("div", { class: "row" }, h("span", { class: "spacer" }), btn("Save linking", { cls: "primary", onclick: () => saveSection("linking", linking) })),
     h("div", { class: "section-gap" }), h("h2", null, "Frequency information (FIG 0/21)"), fiEditor,
     ro ? null : h("div", { class: "row" }, h("span", { class: "spacer" }), btn("Save frequency information", { cls: "primary", onclick: () => saveSection("frequency_information", fi) })),
     h("div", { class: "section-gap" }), h("h2", null, "Services in other ensembles (FIG 0/24)"), othEditor,
-    ro ? null : h("div", { class: "row" }, h("span", { class: "spacer" }), btn("Save other ensembles", { cls: "primary", onclick: () => saveSection("other-services", oth) })));
+    ro ? null : h("div", { class: "row" }, h("span", { class: "spacer" }), btn("Save other ensembles", { cls: "primary", onclick: () => saveSection("other-services", oth) }))));
 }
 
 /* ============================== announcements ============================== */
@@ -1699,6 +1749,292 @@ async function withProgress(title, promise) {
   try { return await promise; } finally { stop = true; back.remove(); }
 }
 
+/* simple linking: FM + other DAB multiplexes per station (generates linking / FI / other-services) */
+/* ============================== schedule ============================== */
+
+const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const ACTION_KINDS = [["label", "Rename"], ["pty", "Set PTY"], ["source", "Switch source"], ["bitrate", "Change bitrate"],
+  ["onair", "Put on air"], ["offair", "Take off air"]];
+
+function whenText(e) {
+  const span = e.end ? `${e.start}–${e.end}` : `at ${e.start}`;
+  if (e.repeat === "once") return `${e.date} ${span}`;
+  const d = e.days || [];
+  const days = d.length === 7 ? "Every day" : d.join() === "0,1,2,3,4" ? "Weekdays" : d.join() === "5,6" ? "Weekends" : d.map((x) => DAYS[x]).join(", ");
+  return `${days} ${span}`;
+}
+
+async function pageSchedule(root) {
+  setCrumbs("Schedule");
+  const d = await api("GET", "/api/schedule");
+  const ed = isEditor();
+  const run = async (e, what) => {
+    try {
+      const r = await api("POST", `/api/schedule/${e.id}/${what}`);
+      toast(r.message || (r.ok ? "Done." : "Failed."), r.ok ? "ok" : "error"); pokeStatus(); route();
+    } catch (err) { route(); }
+  };
+  const del = async (e) => {
+    if (!(await confirmDialog(e.active ? `"${e.name}" is running: what it changed is put back first, then it is deleted.` : `Delete "${e.name}"?`, { okText: "Delete", danger: true }))) return;
+    try { await api("DELETE", `/api/schedule/${e.id}`); toast("Deleted.", "ok"); route(); } catch (err) { /* toasted */ }
+  };
+  const status = (e) => {
+    if (e.active) return h("span", { class: "chip green" }, icon("zap"), `running until ${e.end_text}`);
+    const parts = [];
+    if (!e.enabled) parts.push(h("span", { class: "chip" }, "paused"));
+    else if (e.next_text) parts.push(h("div", { class: "small" }, "next ", h("b", null, e.next_text)));
+    else parts.push(h("span", { class: "small muted" }, "no more runs"));
+    if (e.last) parts.push(h("div", { class: "small " + (e.last.ok ? "muted" : "text-red") }, `${e.last.phase} ${e.last.text}: ${e.last.ok ? "ok" : e.last.message}`));
+    return h("div", null, parts);
+  };
+  const rows = d.events.map((e) => h("tr", null,
+    h("td", null, h("b", null, e.name), h("div", { class: "small muted" }, e.summary.join(" · "))),
+    h("td", { class: "nowrap" }, whenText(e)),
+    h("td", null, status(e)),
+    ed ? h("td", { class: "nowrap" },
+      e.active ? btn("End now", { cls: "sm ghost", icon: "pause", onclick: () => run(e, "end") }) : btn("Run now", { cls: "sm ghost", icon: "play", onclick: () => run(e, "start") }),
+      iconBtn("edit", "Edit", () => scheduleEditor(d, e)), iconBtn("trash", "Delete", () => del(e))) : null));
+  put(root,
+    h("div", { class: "page-head" }, h("div", null, h("h1", null, "Schedule"),
+      h("p", null, `Timed changes: renames, PTY, source switches, stations on and off air, regional splits. Server time: ${d.now_text}${d.tz ? " " + d.tz : ""}.`)),
+      h("span", { class: "spacer" }), ed ? h("div", { class: "row" },
+        btn("Regional split", { icon: "shuffle", onclick: () => scheduleEditor(d, null, "split") }),
+        btn("New event", { cls: "primary", icon: "plus", onclick: () => scheduleEditor(d, null) })) : null),
+    h("div", { class: "banner blue" }, icon("info"), h("div", { class: "grow" },
+      "Each event is applied on its own when its time comes; unapplied changes in the draft are left alone (and get the scheduled change too). ",
+      "With an end time, what it changed is put back at the end. Renames and PTY go on air without a restart; with the patched odr-dabmux (Settings → odr-dabmux) so do bitrate changes and stations on/off air. A source switch restarts that station's encoder.")),
+    h("div", { class: "card mt" }, d.events.length ? h("div", { class: "table-wrap" }, h("table", null,
+      h("thead", null, h("tr", null, ["Event", "When", "Status", ed ? "" : null].filter((x) => x !== null).map((x) => h("th", null, x)))),
+      h("tbody", null, rows))) : h("div", { class: "card-pad muted" }, "Nothing scheduled yet.")),
+    d.history.length ? h("details", { class: "advanced mt" }, h("summary", null, `History (${d.history.length})`),
+      h("div", { class: "table-wrap" }, h("table", null, h("tbody", null, d.history.map((x) => h("tr", null,
+        h("td", { class: "nowrap small" }, x.text), h("td", null, x.name), h("td", { class: "small" }, x.phase),
+        h("td", { class: "small " + (x.ok ? "muted" : "text-red") }, x.ok ? (x.live ? "ok, live" : "ok") : x.message))))))) : null);
+}
+
+function scheduleEditor(d, ev, preset) {
+  const st = d.stations;
+  const stOpts = (offair) => st.filter((s) => offair === undefined || s.offair === offair).map((s) => [s.id, `${s.label} · ${s.id}${s.offair ? " (off air)" : ""}`]);
+  const today = new Date().toISOString().slice(0, 10);
+  const e = ev || (preset === "split"
+    ? { name: "Regional split", repeat: "weekly", days: [0, 1, 2, 3, 4], start: "07:00", end: "09:00", enabled: true,
+        actions: [{ type: "bitrate", station: (st.find((s) => !s.offair) || {}).id, bitrate: 64 }, { type: "onair", station: (st.find((s) => s.offair) || {}).id }] }
+    : { name: "", repeat: "once", date: today, days: [0, 1, 2, 3, 4], start: "", end: "", enabled: true, actions: [{ type: "label", station: (st[0] || {}).id }] });
+  const name = inp(e.name, { maxlength: 80, placeholder: "Breakfast opt-out" });
+  let repeat = e.repeat || "once";
+  const date = inp(e.date || today, { type: "date" });
+  const dayBoxes = DAYS.map((l, i) => toggle(l, (e.days || []).includes(i)));
+  const start = inp(e.start, { type: "time" });
+  const end = inp(e.end || "", { type: "time" });
+  const enabled = toggle("Enabled", e.enabled !== false);
+  const seg = h("div", { class: "segmented" });
+  const dateField = field("Date", date);
+  const daysField = h("div", { class: "field" }, h("label", null, "Days"), h("div", { class: "row wrap" }, dayBoxes.map((b) => b.el)));
+  const drawRepeat = () => {
+    clear(seg);
+    [["once", "Once"], ["weekly", "Weekly"]].forEach(([k, l]) => seg.appendChild(h("button", { class: repeat === k ? "on" : "", onclick: () => { repeat = k; drawRepeat(); } }, l)));
+    dateField.classList.toggle("hidden", repeat !== "once"); daysField.classList.toggle("hidden", repeat !== "weekly");
+  };
+  const actions = h("div", { class: "stack" });
+  const addAction = (a = {}) => {
+    const type = sel(a.type || "label", ACTION_KINDS);
+    const station = sel(a.station || "", []);
+    const params = h("div", { class: "grid-2" });
+    const vals = {};
+    const row = h("div", { class: "card card-pad stack sched-action" });
+    const draw = () => {
+      const t = type.value;
+      const keep = station.value || a.station;
+      clear(station); stOpts(t === "onair" ? true : t === "offair" ? false : t === "source" || t === "bitrate" || t === "label" || t === "pty" ? false : undefined)
+        .forEach(([v, l]) => station.appendChild(h("option", { value: v, selected: v === keep }, l)));
+      const s = st.find((x) => x.id === station.value) || {};
+      clear(params);
+      Object.keys(vals).forEach((k) => delete vals[k]);
+      if (t === "label") {
+        vals.label = inp(a.label ?? "", { maxlength: 16, placeholder: s.label || "" });
+        vals.shortlabel = inp(a.shortlabel ?? "", { maxlength: 8, placeholder: "first 8 letters" });
+        put(params, field("New label", vals.label, { max: 16 }), field("Short label", vals.shortlabel, { max: 8, hint: "Letters taken from the label." }));
+      } else if (t === "pty") {
+        vals.pty = sel(a.pty ?? s.pty ?? 0, (d.pty_names || []).map((n, i) => [i, `${i} · ${n}`]));
+        put(params, field("PTY", vals.pty), (d.dynpty || []).includes(station.value) ? h("div", { class: "banner amber" }, icon("alert"), "This station has dynamic PTY on: it will set its own PTY again at its next poll.") : h("span"));
+      } else if (t === "bitrate") {
+        vals.bitrate = inp(a.bitrate ?? s.bitrate ?? "", { type: "number", min: 8, max: 384, step: 8 });
+        put(params, field("Bitrate (kbps)", vals.bitrate, { hint: `Now ${s.bitrate || "?"} kbps. The protection level stays; the encoder follows.` }));
+      } else if (t === "source") {
+        vals.input = inp(a.input ?? "", { placeholder: s.input || "https://stream.example/opt-out.mp3" });
+        put(params, field("Source", vals.input, { hint: s.local === false ? "This station has no local encoder." : "Same input type as now (URL, device…). The encoder restarts." }));
+      } else {
+        put(params, h("p", { class: "small muted" }, t === "onair" ? "A station prepared and taken off air (Stations page). Make sure there is room in the multiplex." : "Kept in the config, ready to be put back."));
+      }
+    };
+    type.addEventListener("change", () => { a = { type: type.value, station: station.value }; draw(); });
+    station.addEventListener("change", () => { a = { ...a, station: station.value }; draw(); });
+    row._get = () => {
+      const o = { type: type.value, station: station.value };
+      for (const [k, v] of Object.entries(vals)) o[k] = v.value;
+      return o;
+    };
+    put(row, h("div", { class: "grid-3 link-row" }, field("Action", type), field("Station", station),
+      h("div", { class: "field" }, h("label", null, " "), btn("Remove", { cls: "ghost sm", icon: "trash", onclick: () => row.remove() }))), params);
+    actions.appendChild(row);
+    draw();
+  };
+  (e.actions || []).forEach(addAction);
+  drawRepeat();
+  const body = h("div", { class: "stack" },
+    preset === "split" ? h("div", { class: "banner blue" }, icon("info"), h("div", { class: "grow" },
+      "A regional split puts a second station on air for a while. Set the regional version up first as its own station (Add station, with its own SId and feed) and take it off air on the Stations page. ",
+      "At the start this lowers the main station's bitrate to make room and puts the regional one on air; at the end both go back.")) : null,
+    h("div", { class: "grid-2" }, field("Name", name), h("div", { class: "field" }, h("label", null, "Repeat"), seg)),
+    dateField, daysField,
+    h("div", { class: "grid-2" }, field("Start", start), field("End (optional)", end, { hint: "With an end time, everything is put back as it was. Empty: the change stays." })),
+    enabled.el,
+    h("h3", null, "Actions"), actions,
+    h("div", null, btn("Add action", { cls: "ghost sm", icon: "plus", onclick: () => addAction({ type: "label", station: (st[0] || {}).id }) })));
+  const m = modal({ title: ev ? `Edit "${ev.name}"` : preset === "split" ? "New regional split" : "New scheduled event", body, wide: true,
+    foot: [btn("Cancel", { onclick: () => m.close() }), btn(ev ? "Save" : "Create", { cls: "primary", onclick: async () => {
+      const payload = { name: name.value, repeat, date: date.value, days: dayBoxes.map((b, i) => (b.box.checked ? i : null)).filter((x) => x !== null),
+        start: start.value, end: end.value, enabled: enabled.box.checked, actions: [...actions.children].map((r) => r._get()) };
+      try {
+        await api(ev ? "PUT" : "POST", ev ? `/api/schedule/${ev.id}` : "/api/schedule", payload);
+        m.close(); toast("Saved.", "ok"); route();
+      } catch (err) { /* toasted */ }
+    } })] });
+}
+
+function stationLinkCard(id, s, ro) {
+  const el = h("div", { class: "stack" }, h("p", { class: "muted" }, "Loading…"));
+  (async () => {
+    const L = await api("GET", "/api/linkage");
+    const d = L.stations[id] || { pi: null, fm: [], same: true, dab: [], lsn: null };
+    const sidHex = String((s.service || {}).id || "").replace(/^0x/i, "").toUpperCase();
+    const pi = inp(d.pi || "", { class: "mono", placeholder: sidHex.length <= 4 ? "0x" + sidHex.padStart(4, "0") + " (the SId)" : "0x…", disabled: ro });
+    const piEcc = inp(d.pi_ecc || "", { class: "mono", placeholder: "same as the service", disabled: ro });
+    const fm = inp((d.fm || []).join(" "), { class: "mono", placeholder: "87.6 101.4 105.2", disabled: ro });
+    const same = toggle("FM and the other multiplexes carry the same programme (hard link: receivers may switch without asking)", d.same !== false, { disabled: ro });
+    const lsn = inp(d.lsn || "", { class: "mono", placeholder: "automatic", disabled: ro });
+    const muxOpts = [["", "— no multiplex, link by SId only —"], ...L.muxes.map((m) => [m.eid, `${m.label ? m.label + " · " : ""}${m.eid} · ${m.channels.join(", ")}`])];
+    const rows = h("div", { class: "stack" });
+    const addRow = (x = {}) => {
+      const mx = sel(x.eid || (L.muxes[0] ? L.muxes[0].eid : ""), muxOpts, { disabled: ro });
+      const sid = inp(x.sid || "", { class: "mono", placeholder: "same SId", disabled: ro });
+      const ecc = inp(x.ecc || "", { class: "mono", placeholder: "same ECC", disabled: ro });
+      const row = h("div", { class: "grid-4 link-row" }, field("Multiplex", mx), field("SId there", sid), field("ECC there", ecc),
+        ro ? h("span") : h("div", { class: "field" }, h("label", null, " "), btn("Remove", { cls: "ghost sm", icon: "trash", onclick: () => { row.remove(); DIRTY.add(saveBtn); } })));
+      row._get = () => ({ eid: mx.value || null, sid: sid.value || null, ecc: ecc.value || null });
+      rows.appendChild(row);
+    };
+    (d.dab || []).forEach(addRow);
+    const saveBtn = btn("Save linking", { cls: "primary", onclick: async () => {
+      try {
+        await api("PUT", `/api/stations/${encodeURIComponent(id)}/linkage`, { pi: pi.value, pi_ecc: piEcc.value, fm: fm.value, same: same.box.checked, lsn: lsn.value,
+          dab: [...rows.children].map((r) => r._get()) });
+        toast("Saved to the draft. Linking changes go on air without a restart when you Apply.", "ok"); pokeStatus(); route();
+      } catch (e) { /* toasted */ }
+    } });
+    const manual = Object.values(L.manual || {}).reduce((n, a) => n + a.length, 0);
+    put(clear(el),
+      manual ? h("div", { class: "banner amber" }, icon("alert"), h("div", { class: "grow" }, `The mux also has ${manual} hand-made linking entr${manual === 1 ? "y" : "ies"}. `,
+        h("a", { href: "#/linking" }, "See Linking & FI"), " to convert them, so everything for this station shows here.")) : null,
+      h("div", { class: "card card-pad stack" }, h("h3", null, "FM"),
+        h("p", { class: "small muted" }, "Where this station is on FM. Receivers use it to follow the station when DAB fades out."),
+        h("div", { class: "grid-3" }, field("PI code", pi), field("FM frequencies (MHz)", fm, { hint: "Separated by spaces. Empty = not on FM." }), field("PI country (ECC)", piEcc, { hint: "Only if FM is in another country." }))),
+      h("div", { class: "card card-pad stack" }, h("h3", null, "Other DAB multiplexes"),
+        h("p", { class: "small muted" }, "Other multiplexes that carry this station. Pick the multiplex (its channels are sent too); fill in SId/ECC only when they differ there."),
+        L.muxes.length ? null : h("div", { class: "banner" }, icon("info"), h("div", { class: "grow" }, "Add the other multiplexes on the ", h("a", { href: "#/linking" }, "Linking & FI"), " page first.")),
+        rows, ro ? null : h("div", null, btn("Add multiplex", { cls: "ghost sm", icon: "plus", onclick: () => addRow({}) }))),
+      h("div", { class: "card card-pad stack" }, same.el,
+        h("div", { class: "grid-3" }, field("Linkage set number", lsn, { hint: "12-bit, must be unique in your country. Empty = pick a free one." }))),
+      ro ? null : h("div", { class: "row" }, h("span", { class: "spacer" }), saveBtn));
+  })();
+  return el;
+}
+
+/* the list of other DAB multiplexes, shared by every station */
+function otherMuxCard(L, ro) {
+  const rows = h("div", { class: "stack" });
+  const chanList = "dab-channels";
+  const addRow = (m = {}) => {
+    const label = inp(m.label || "", { placeholder: "e.g. Regional mux", maxlength: 40, disabled: ro });
+    const eid = inp(m.eid || "", { class: "mono", placeholder: "0xCFCB", disabled: ro });
+    const ch = inp((m.channels || []).join(" "), { class: "mono", placeholder: "5A 11C", list: chanList, disabled: ro });
+    const adj = toggle("Neighbouring area", m.adjacent !== false, { disabled: ro });
+    const row = h("div", { class: "grid-4 link-row" }, field("Name", label), field("EId", eid), field("Channels", ch),
+      h("div", { class: "field" }, h("label", null, " "), h("div", { class: "row" }, adj.el, ro ? null : btn("Remove", { cls: "ghost sm", icon: "trash", onclick: () => { row.remove(); DIRTY.add(saveBtn); } }))));
+    row._get = () => ({ label: label.value, eid: eid.value, channels: ch.value.trim().split(/[\s,]+/).filter(Boolean).map((c) => c.toUpperCase()), adjacent: adj.box.checked });
+    rows.appendChild(row);
+  };
+  L.muxes.forEach(addRow);
+  const saveBtn = btn("Save multiplexes", { cls: "primary", onclick: async () => {
+    try { await api("PUT", "/api/linkage/muxes", { muxes: [...rows.children].map((r) => r._get()) }); toast("Saved to the draft. Apply when ready.", "ok"); pokeStatus(); route(); } catch (e) { /* toasted */ }
+  } });
+  return h("div", { class: "card card-pad stack" }, h("h3", null, "Other DAB multiplexes"),
+    h("p", { class: "small muted" }, "Neighbouring or overlapping multiplexes. Their channels are broadcast as frequency information; on each station's Linking tab you tick which of them also carry it."),
+    h("datalist", { id: chanList }, (L.channels || []).map((c) => h("option", { value: c }))),
+    rows.children.length || !ro ? rows : h("p", { class: "muted" }, "None."),
+    ro ? null : h("div", { class: "row" }, btn("Add multiplex", { cls: "ghost sm", icon: "plus", onclick: () => addRow() }), h("span", { class: "spacer" }), saveBtn));
+}
+
+/* dynamic PTY: the manager polls a JSON API and sets the PTY on air */
+function dynPtyCard(id, ro) {
+  const el = h("div", { class: "card card-pad stack mt" }, h("h3", null, "Dynamic PTY"), h("p", { class: "muted small" }, "Loading…"));
+  const url = `/api/stations/${encodeURIComponent(id)}/dynpty`;
+  const ptyOpts = PTY.map((p, i) => [i, `${i} ${p}`]);
+  (async () => {
+    let r;
+    try { r = await api("GET", url, undefined, { quiet: true }); } catch (e) { clear(el).appendChild(h("p", { class: "muted" }, "Not available.")); return; }
+    const c = r.config;
+    const on = toggle("Set this station's PTY from a JSON API", !!c.enabled, { disabled: ro });
+    const u = inp(c.url, { class: "mono", placeholder: "https://example.org/nowplaying.json", disabled: ro });
+    const path = inp(c.path, { class: "mono", placeholder: "now.genre or items[0].type", disabled: ro });
+    const every = inp(c.interval || 30, { type: "number", min: 5, max: 3600, disabled: ro });
+    const nums = toggle("If no rule matches and the value is a number 0–31, use it as the PTY", !!c.numbers, { disabled: ro });
+    const dflt = sel(String(c.default ?? "config"), [["config", "the PTY set on the Service tab"], ["keep", "leave the PTY as it is"], ...ptyOpts.map(([i, l]) => [String(i), l])], { disabled: ro });
+    const rows = h("div", { class: "stack" });
+    const addRow = (m = "", p = 0) => {
+      const mi = inp(m, { placeholder: "news, chart*, 10-14", disabled: ro }), ps = sel(p, ptyOpts, { disabled: ro });
+      const row = h("div", { class: "row dynpty-rule" }, h("span", { class: "grow" }, mi), h("span", { class: "muted" }, "→"), ps,
+        ro ? null : iconBtn("trash", "Remove rule", () => { row.remove(); DIRTY.add(saveBtn); }));
+      row._get = () => ({ match: mi.value, pty: parseInt(ps.value) });
+      rows.appendChild(row);
+    };
+    (c.rules || []).forEach((x) => addRow(x.match, x.pty));
+    const result = h("div");
+    const showStatus = (st) => {
+      clear(result);
+      if (!st) return;
+      result.appendChild(h("div", { class: "banner " + (st.error ? "red" : "green") }, icon(st.error ? "alert" : "check"),
+        h("div", { class: "grow" }, st.error ? `Last poll ${fmtDate(st.ts)}: ${st.error}` :
+          `Last poll ${fmtDate(st.ts)}: value “${st.value ?? ""}” → ${st.pty == null ? "unchanged" : `PTY ${st.pty} ${PTY[st.pty] || ""}`} (${st.why})`)));
+    };
+    showStatus(r.status);
+    const payload = () => ({ enabled: on.box.checked, url: u.value, path: path.value, interval: every.value, numbers: nums.box.checked,
+      default: dflt.value, rules: [...rows.children].map((x) => x._get()) });
+    const saveBtn = btn("Save dynamic PTY", { cls: "primary", onclick: async () => {
+      try { const x = await api("PUT", url, payload()); toast(x.config.enabled ? "Saved. The PTY follows the API from now on, without a restart." : "Saved.", "ok"); showStatus(x.status); } catch (e) { /* toasted */ }
+    } });
+    const testBtn = btn("Test", { cls: "ghost", icon: "zap", onclick: async () => {
+      try {
+        const x = await api("POST", url + "/test", payload());
+        clear(result).appendChild(x.ok
+          ? h("div", { class: "banner green" }, icon("check"), h("div", { class: "grow" }, `The API says “${x.value ?? ""}” → `, h("b", null, x.pty == null ? "no change" : `PTY ${x.pty} ${x.name || ""}`), ` (${x.why}). Nothing was changed on air.`))
+          : h("div", { class: "banner red" }, icon("alert"), h("div", { class: "grow" }, x.error)));
+      } catch (e) { /* toasted */ }
+    } });
+    put(clear(el), h("h3", null, "Dynamic PTY"),
+      h("p", { class: "small muted" }, "The manager reads a value from your JSON API (for example the genre of the show on air) and sets the PTY live through the odr-dabmux remote control. Nothing restarts and the mux file keeps the PTY from above."),
+      on.el,
+      h("div", { class: "grid-3" }, h("div", { style: "grid-column: span 2" }, field("API URL", u)), field("Check every (seconds)", every)),
+      field("Where the value is in the JSON", path, { hint: "Dots for objects, [n] for lists. Empty = the whole response is the value." }),
+      h("h4", null, "Rules"), h("p", { class: "small muted" }, "First match wins. Matching ignores upper/lower case; * and ? are wildcards; 10-14 matches numbers in that range."),
+      rows, ro ? null : h("div", null, btn("Add rule", { cls: "ghost sm", icon: "plus", onclick: () => addRow() })),
+      nums.el, field("When nothing matches", dflt),
+      result,
+      ro ? null : h("div", { class: "row" }, h("span", { class: "spacer" }), testBtn, saveBtn));
+  })();
+  return el;
+}
+
 async function pageChanges(root) {
   setCrumbs("Changes & history");
   const [d, b] = await Promise.all([api("GET", "/api/draft"), api("GET", "/api/backups")]);
@@ -1734,7 +2070,10 @@ async function pageChanges(root) {
       d.stale ? h("div", { class: "banner red" }, icon("alert"), "The files on disk changed since these edits started (someone edited them by hand). Applying will overwrite those changes. Discard the draft to start from the files on disk.") : null,
       h("div", { class: "row" }, h("h3", null, "Unapplied changes"), h("span", { class: "spacer" }),
         isEditor() ? btn("Discard", { cls: "ghost danger", icon: "trash", onclick: async () => { if (await confirmDialog("Throw away all unapplied changes?", { danger: true, okText: "Discard" })) { await api("POST", "/api/draft/discard", {}); pokeStatus(); route(); } } }) : null,
-        isEditor() ? btn("Apply now", { cls: "primary", icon: "zap", onclick: async () => { if (await confirmDialog("Write the files and reload supervisor / odr-dabmux as set in Settings (reread/update, or a full supervisor restart)? A backup is taken first.", { okText: "Apply" })) apply(); } }) : null),
+        isEditor() ? btn("Apply now", { cls: "primary", icon: "zap", onclick: async () => { if (await confirmDialog(d.plan && d.plan.live ? (d.plan.mode === "reconfigure" ? "Write the files and have odr-dabmux switch over to them live? Nothing restarts; if odr-dabmux refuses the change it is restarted instead. A backup is taken first." : "Write the files and change it on air through the odr-dabmux remote control? Nothing restarts. A backup is taken first.") : "Write the files and reload supervisor / odr-dabmux as set in Settings (reread/update, or a full supervisor restart)? A backup is taken first.", { okText: "Apply" })) apply(); } }) : null),
+      d.plan && d.plan.mux_changed ? (d.plan.live
+        ? h("div", { class: "banner green" }, icon("zap"), h("div", { class: "grow" }, h("b", null, "Goes on air live: odr-dabmux is not restarted. "), d.plan.mode === "reconfigure" ? "The patched odr-dabmux switches to the new configuration between frames; stations that are not changed keep playing." : (d.plan.changes || []).join("; ")))
+        : h("div", { class: "banner amber" }, icon("alert"), h("div", { class: "grow" }, h("b", null, "odr-dabmux restarts on Apply"), d.plan.why ? ` (${d.plan.why}).` : ".", " Labels, PTY and linking changes on their own go on air without a restart."))) : null,
       h("ul", { class: "small" }, d.log.map((l) => h("li", null, `${fmtDate(l.ts)} · ${l.user}: ${l.summary}`))),
       fsOps.length ? h("div", { class: "banner amber" }, icon("folder"), h("div", { class: "grow" }, h("b", null, "Folder changes: "), h("ul", null, fsOps.map((o) => h("li", { class: "mono small" },
         o.op === "move_many" ? o.moves.map((mv) => `${mv.from} → ${mv.to}`).join("; ") : o.op === "archive" ? `archive ${o.path} → ${o.to}` : `${o.op} ${o.path}`))))) : null,
@@ -1863,6 +2202,8 @@ async function pageSettings(root) {
   const sudoMode = sel(s.supervisor_sudo || "auto", [["auto", "use sudo supervisorctl when the socket is root-only"], ["always", "always use sudo supervisorctl"], ["never", "never use sudo"]]);
   const run = toggle("Run supervisor / odr-dabmux commands on Apply", s.run_commands);
   const vdm = toggle("Test-run the new config through odr-dabmux before Apply writes it", s.validate_with_dabmux !== false);
+  const liveAp = toggle("Change labels, PTY and linking on air without restarting odr-dabmux", s.live_apply !== false);
+  const rcEp = f("dabmux_rc", { class: "mono", placeholder: "from the mux file (remotecontrol)" });
   const levels = sel(s.levels_source, [["dabmux", "odr-dabmux management port (no extra sockets)"], ["stats", "odr-audioenc --stats sockets"], ["both", "Both (encoder sockets when free)"]]);
   const mgmt = f("dabmux_mgmt", { class: "mono", placeholder: "from the mux file" }), onair = f("onair_edi", { class: "mono", placeholder: "auto" });
   const sdb = f("silence_db", { type: "number" }), ssec = f("silence_secs", { type: "number" });
@@ -1887,7 +2228,8 @@ async function pageSettings(root) {
       h("div", { class: "grid-2" }, field("After Apply", reloadMode, { hint: "Restarting the service briefly takes every station off air." }), field("Service restart command", restartCmd)),
       field("Restart odr-dabmux with", restart, { hint: "auto (a supervisor program running odr-dabmux), none, supervisor:<program>, systemd:<unit> or command:<shell command>." }),
       field("Permissions", sudoMode, { hint: "The default supervisor socket is root-only; the installer adds a sudoers rule so the manager can use sudo -n supervisorctl." }),
-      run.el, vdm.el),
+      run.el, vdm.el, liveAp.el,
+      field("odr-dabmux remote control", rcEp, { hint: "A telnet port (e.g. 12721) or tcp://127.0.0.1:12722. Empty = the remotecontrol section of the mux file." })),
     h("div", { class: "card card-pad stack mt" }, h("h3", null, "Monitoring"),
       h("div", { class: "grid-2" }, field("Audio levels from", levels), field("odr-dabmux management endpoint", mgmt)),
       h("div", { class: "grid-3" }, field("Silence below (dBFS)", sdb), field("…for (seconds)", ssec), field("On-air decoder (EDI output)", onair, { hint: "auto = the mux's EDI TCP output, off, or tcp://host:port." }))),
@@ -1898,10 +2240,11 @@ async function pageSettings(root) {
         h("dt", null, "odr-dabmux"), h("dd", null, caps.dabmux ? caps.dabmux.version : "not found"), h("dt", null, "ffmpeg"), h("dd", null, caps.ffmpeg ? `found${caps.ffmpeg.libx264 ? " · libx264" : ""}${caps.ffmpeg.he_aac ? " · libfdk_aac" : ""}` : "not found")),
       h("div", { class: "grid-2" }, tools.map(([t, i]) => field(`${t} path`, i)))),
     updatesCard(),
+    dabmuxCard(),
     h("div", { class: "row mt" }, h("span", { class: "spacer" }), btn("Save settings", { cls: "primary", onclick: async () => {
       try {
         await api("PUT", "/api/settings", { supervisor_socket: sock.value, supervisorctl: ctl.value, supervisor_conf: sconf.value, dabmux_restart: restart.value || "auto", run_commands: run.box.checked,
-          supervisor_reload: reloadMode.value, validate_with_dabmux: vdm.box.checked, supervisor_restart_cmd: restartCmd.value || "sudo -n systemctl restart supervisor", supervisor_sudo: sudoMode.value,
+          supervisor_reload: reloadMode.value, validate_with_dabmux: vdm.box.checked, live_apply: liveAp.box.checked, dabmux_rc: rcEp.value, supervisor_restart_cmd: restartCmd.value || "sudo -n systemctl restart supervisor", supervisor_sudo: sudoMode.value,
           levels_source: levels.value, dabmux_mgmt: mgmt.value, onair_edi: onair.value || "auto", silence_db: sdb.value, silence_secs: ssec.value, stats_dir: statsDir.value, encoder_user: encUser.value,
           tool_paths: Object.fromEntries(tools.map(([t, i]) => [t, i.value])) });
         toast("Saved.", "ok");
@@ -1912,6 +2255,48 @@ async function pageSettings(root) {
 }
 
 /* ============================== updates ============================== */
+
+/* patched odr-dabmux: build with the installed options, activate, roll back */
+function dabmuxCard() {
+  const body = h("div", { class: "stack" });
+  const card = h("div", { class: "card card-pad stack mt" }, h("h3", null, "odr-dabmux"), body);
+  let timer = null;
+  const load = async () => {
+    let d;
+    try { d = await api("GET", "/api/dabmux", undefined, { quiet: true }); } catch (e) { clear(body).appendChild(h("p", { class: "muted" }, "Not available.")); return; }
+    const st = d.status || {}, inst = st.installed || {}, run = d.running || {};
+    const busy = !!d.pending || st.state === "running";
+    const req = async (action, confirmText) => {
+      if (confirmText && !(await confirmDialog(confirmText, { okText: "Go ahead" }))) return;
+      try { await api("POST", "/api/dabmux", { action }); toast("Started. This takes a few minutes; this card shows progress.", "ok"); load(); } catch (e) { /* toasted */ }
+    };
+    const newer = inst.latest && inst.version && inst.latest !== inst.version.replace(/-.*/, "") ? inst.latest : null;
+    put(clear(body),
+      h("p", { class: "small muted" }, "The manager can build odr-dabmux with a small patch that lets it load a changed config while it runs: stations can be added, removed, switched off and on, or change bitrate without restarting the multiplexer. It is built from the official source with the same options as your current odr-dabmux, tested with your mux config, and only used from the next start of the multiplexer. Your original program is kept, and Roll back returns to it."),
+      h("dl", { class: "kv" },
+        h("dt", null, "Installed"), h("dd", { class: "mono" }, inst.path ? `${inst.version || "?"} · ${inst.path}` : (st.message || "unknown — press Check")),
+        h("dt", null, "Patched build"), h("dd", null, inst.patched ? h("span", { class: "chip green" }, inst.patched) : "no"),
+        h("dt", null, "Build options"), h("dd", { class: "mono small" }, inst.flags_source ? `${inst.flags || "(defaults)"} — ${inst.flags_source === "detected" ? "worked out from the program" : "from " + inst.flags_source.replace(/^config\.log:/, "")}` : "—"),
+        h("dt", null, "Running multiplexer"), h("dd", null, !run.reachable ? h("span", { class: "muted" }, run.why || "not reachable") :
+          run.reconfigure ? h("span", { class: "chip green" }, "live reconfiguration available") : h("span", { class: "chip amber" }, "stock: big changes restart it")),
+        newer ? [h("dt", null, "Newest release"), h("dd", null, newer)] : null),
+      busy ? h("div", { class: "banner blue" }, h("span", { class: "spin" }), h("div", { class: "grow" }, st.state === "running" ? st.message : "Waiting for the builder…")) :
+        st.state === "error" ? h("div", { class: "banner red" }, icon("alert"), h("div", { class: "grow" }, st.message)) :
+        st.message ? h("div", { class: "banner green" }, icon("check"), h("div", { class: "grow" }, st.message)) : null,
+      inst.patched && run.reachable && !run.reconfigure ? h("div", { class: "banner amber" }, icon("info"), h("div", { class: "grow" }, "The patched odr-dabmux is installed but the multiplexer still runs the old one. It switches at its next restart, or restart it now (a few seconds off air)."),
+        btn("Restart odr-dabmux", { cls: "danger ghost", onclick: async () => { if (await confirmDialog("Restart odr-dabmux now? Every station goes off air for a few seconds.", { danger: true, okText: "Restart" })) { try { const r = await api("POST", "/api/dabmux/restart", {}); toast(r.log.join(" "), "ok"); setTimeout(load, 3000); } catch (e) { /* toasted */ } } } })) : null,
+      d.log ? h("details", null, h("summary", null, "Build log"), h("div", { class: "code log" }, d.log)) : null,
+      h("div", { class: "row wrap" }, h("span", { class: "spacer" }),
+        btn("Check", { icon: "refresh", disabled: busy, onclick: () => req("status") }),
+        inst.stock ? btn("Roll back", { cls: "ghost danger", disabled: busy, onclick: () => req("rollback", "Go back to the original odr-dabmux? It is used from the next start of the multiplexer.") }) : null,
+        newer ? btn(`Build ${newer} + patch`, { disabled: busy, onclick: () => req("latest", `Download odr-dabmux ${newer}, build it with the patch and your build options, test it and install it? The running multiplexer is not touched.`) }) : null,
+        btn(inst.patched ? "Rebuild patched" : "Build patched odr-dabmux", { cls: "primary", icon: "zap", disabled: busy, onclick: () => req("build", "Build odr-dabmux (same version) with the patch and your build options, test it with your mux config and install it? The running multiplexer is not touched.") })));
+    clearTimeout(timer);
+    if (busy && document.body.contains(card)) timer = setTimeout(load, 2000);
+  };
+  load();
+  return card;
+}
 
 function updatesCard() {
   const body = h("div", { class: "stack" });
