@@ -132,6 +132,68 @@ class Project:
     def cu_used(self) -> int:
         return sum(self.subch_cu(sc) for sc in self.subchannels())
 
+    @staticmethod
+    def fixed_start(sc: Node):
+        """A subchannel's 'startaddress': a CU number, 'end', or None (placed automatically).
+        Raises ValueError for anything else."""
+        v = sc.get('startaddress')
+        if v is None or str(v).strip() == '':
+            return None
+        v = str(v).strip().strip('"')
+        if v == 'end':
+            return 'end'
+        n = parse_int(v)
+        if n is None or not 0 <= n <= 863 or not v.isdigit():
+            raise ValueError(f'subchannel {sc.key}: startaddress must be 0 to 863 or "end", not "{v}"')
+        return n
+
+    def cu_layout(self, previous: Optional[Dict[str, int]] = None) -> Dict[str, tuple]:
+        """Where each subchannel sits in the CIF: {uid: (start, size)}, as the patched odr-dabmux
+        places them. Pinned ones ('startaddress') first, then 'end' from the top down, then (live
+        reconfiguration) each one at its previous start when it still fits, then the lowest free
+        gap in file order. With nothing pinned and no previous layout this is the usual packing.
+        Raises ValueError when they don't fit."""
+        total = cumod.TOTAL_CU
+        used: List[tuple] = []
+        out: Dict[str, tuple] = {}
+        subs = self.subchannels()
+
+        def fits(start, size):
+            return 0 <= start and start + size <= total and all(start >= e or s >= start + size for s, e in used)
+
+        def place(sc, start, size):
+            out[sc.key] = (start, size)
+            used.append((start, start + size))
+
+        fixed = {sc.key: self.fixed_start(sc) for sc in subs}
+        for sc in subs:
+            f, size = fixed[sc.key], self.subch_cu(sc)
+            if isinstance(f, int):
+                if not fits(f, size):
+                    raise ValueError(f'subchannel {sc.key} at CU {f} ({size} CU) overlaps another one or passes CU {total}')
+                place(sc, f, size)
+        for sc in subs:
+            if fixed[sc.key] == 'end':
+                size = self.subch_cu(sc)
+                start = next((x for x in range(total - size, -1, -1) if fits(x, size)), None)
+                if start is None:
+                    raise ValueError(f'no room at the end for subchannel {sc.key}')
+                place(sc, start, size)
+        if previous:
+            for sc in subs:
+                size = self.subch_cu(sc)
+                if sc.key not in out and sc.key in previous and fits(previous[sc.key], size):
+                    place(sc, previous[sc.key], size)
+        for sc in subs:
+            if sc.key in out:
+                continue
+            size = self.subch_cu(sc)
+            start = next((x for x in range(0, total - size + 1) if fits(x, size)), None)
+            if start is None:
+                raise ValueError(f'no gap big enough for subchannel {sc.key} ({size} CU)')
+            place(sc, start, size)
+        return out
+
     def effective_subch_ids(self) -> Dict[str, Optional[int]]:
         """Subchannel id per uid as odr-dabmux will use it. A subchannel without `id` gets the lowest
         id from 1 up that no *earlier* subchannel uses (it holds 0 itself while searching, so never 0)."""

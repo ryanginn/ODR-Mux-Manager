@@ -190,7 +190,19 @@ class RemoteControl:
             if 'pty' in params:
                 svc_params |= set(params)
         return {'reload_linking': 'reload_linking' in mux, 'reconfigure': 'reconfigure' in mux,
-                'service_active': 'active' in svc_params, 'modules': sorted(mods)}
+                'layout': 'layout' in mux, 'service_active': 'active' in svc_params, 'modules': sorted(mods)}
+
+    def layout(self) -> dict:
+        """{subchannel uid: (start, size)} on air, from a patched odr-dabmux ("get mux layout")."""
+        out = {}
+        for item in self.get('mux', 'layout').split():
+            uid, _, rest = item.partition(':')
+            start, _, size = rest.partition(':')
+            try:
+                out[uid] = (int(start), int(size))
+            except ValueError:
+                continue
+        return out
 
 
 def _have_zmq() -> bool:

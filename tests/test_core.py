@@ -573,10 +573,10 @@ def test_dat_inspector_finds_address_mismatch(tmp_path):
 class _FakeRC:
     """Speaks odr-dabmux's telnet remote control: banner, '> ' prompts, 'ok' replies."""
 
-    def __init__(self, fail_on=None, reconfigure=None):
+    def __init__(self, fail_on=None, reconfigure=None, layout=None):
         import socket
         import threading
-        self.cmds, self.fail_on, self.reconfigure = [], fail_on, reconfigure
+        self.cmds, self.fail_on, self.reconfigure, self.layout = [], fail_on, reconfigure, layout
         self.sock = socket.socket()
         self.sock.bind(('127.0.0.1', 0))
         self.sock.listen(4)
@@ -603,6 +603,8 @@ class _FakeRC:
                             rep += '\treconfigure : x\n'
                     elif line == 'get mux reconfigure':
                         rep = self.reconfigure or 'none'
+                    elif line == 'get mux layout' and self.layout is not None:
+                        rep = self.layout
                     elif self.fail_on and self.fail_on in line:
                         rep = 'Parameter is not exported'
                     else:
@@ -973,5 +975,154 @@ def test_scheduler_rename_window_and_regional_split(tmp_path):
                          now=datetime(2026, 12, 15, 12, 0))
         r = sch.start_now(ev3['id'])
         assert not r['ok'] and ws.live().station(a['id'])['label'] == a['label']
+    finally:
+        rc.close()
+
+
+_SMALL_MUX = """general {
+    dabmode 1
+}
+remotecontrol {
+    telnetport %d
+}
+ensemble {
+    id 0x4fff
+    ecc 0xe2
+    label "Test"
+}
+services {
+    srv-a {
+        id 0xc001
+        label "A"
+    }
+    srv-b {
+        id 0xc002
+        label "B"
+    }
+    srv-spi {
+        id 0xe2c00003
+        label "SPI"
+    }
+}
+subchannels {
+    sub-a {
+        type dabplus
+        bitrate 64
+        id 1
+        protection-profile EEP_A
+        protection 3
+        inputproto zmq
+        inputuri "tcp://*:19001"
+        zmq-buffer 40
+        zmq-prebuffering 20
+    }
+    sub-b {
+        type dabplus
+        bitrate 96
+        id 2
+        protection-profile EEP_A
+        protection 3
+        inputproto zmq
+        inputuri "tcp://*:19002"
+        zmq-buffer 40
+        zmq-prebuffering 20
+    }
+    sub-spi {
+        type packet
+        bitrate 16
+        id 3
+        protection-profile EEP_A
+        protection 3
+        inputproto file
+        inputuri "/tmp/spi.dat"
+        startaddress end
+    }
+}
+components {
+    comp-a {
+        service srv-a
+        subchannel sub-a
+    }
+    comp-b {
+        service srv-b
+        subchannel sub-b
+    }
+    comp-spi {
+        service srv-spi
+        subchannel sub-spi
+        type 5
+    }
+}
+outputs {
+    file "file:///dev/null?type=raw"
+}
+"""
+
+
+def _small(tmp_path, port=0):
+    d = tmp_path / 'small'
+    d.mkdir(exist_ok=True)
+    (d / 'conf.mux').write_text(_SMALL_MUX % port)
+    return Project.load(d, d / 'conf.mux', []), d
+
+
+def test_cu_layout_pinned_end_previous_and_gaps(tmp_path):
+    p, _ = _small(tmp_path)
+    lay = p.cu_layout()
+    a, b, spi = lay['sub-a'], lay['sub-b'], lay['sub-spi']
+    assert a == (0, 48) and b == (48, 72)
+    assert spi[0] + spi[1] == 864                       # flush with the end
+    # B leaves: with the previous layout A stays at 0 and nothing else moves
+    ops.take_off_air(p, 'C002')
+    assert p.cu_layout({'sub-a': 0, 'sub-spi': spi[0]})['sub-a'] == (0, 48)
+    # a station after the one that leaves keeps its place instead of moving down
+    p2, _ = _small(tmp_path)
+    ops.take_off_air(p2, 'C001')                        # A (CU 0-47) leaves
+    prev = {'sub-b': 48, 'sub-spi': spi[0]}
+    assert p2.cu_layout(prev)['sub-b'] == (48, 72)      # B does not slide to 0
+    assert p2.cu_layout()['sub-b'] == (0, 72)           # a fresh start packs it
+    # pinned position, and overlaps are refused
+    p3, _ = _small(tmp_path)
+    ops.set_start_address(p3.subchannel('sub-b'), '400')
+    assert p3.cu_layout()['sub-b'] == (400, 72) and p3.cu_layout()['sub-a'] == (0, 48)
+    ops.set_start_address(p3.subchannel('sub-b'), '20')
+    with pytest.raises(ValueError):
+        ops.set_start_address(p3.subchannel('sub-a'), '0') or p3.cu_layout()
+    assert any(i['code'] == 'cu-position' and i['severity'] == 'error' for i in checker.check(p3))
+    with pytest.raises(ops.OpError):
+        ops.set_start_address(p3.subchannel('sub-a'), '900')
+    ops.set_start_address(p3.subchannel('sub-a'), '')
+    assert p3.subchannel('sub-a').get('startaddress') is None
+    if _DABMUX:
+        from odr_mux.validate import check_with_dabmux
+        p4, _ = _small(tmp_path)
+        assert check_with_dabmux(p4.mux.dumps(), _DABMUX)['ok']
+
+
+def test_plan_keeps_positions_from_the_running_mux(tmp_path):
+    from odr_mux.workspace import Workspace
+    p, d = _small(tmp_path)
+    rc = _FakeRC(reconfigure='ok', layout='sub-a:0:48 sub-b:48:72 sub-spi:852:12')
+    try:
+        (d / 'conf.mux').write_text(_SMALL_MUX % rc.port)
+        ws = Workspace({'state_dir': str(tmp_path / 'st'), 'project_root': str(d), 'mux_path': str(d / 'conf.mux'),
+                        'supervisor_paths': [], 'run_commands': True, 'dabmux_restart': 'none'})
+        ws.edit(lambda p: ops.take_off_air(p, 'C001'), 't', 'A off')
+        plan = ws.live_plan()
+        assert plan['mode'] == 'reconfigure' and not plan.get('moves'), plan
+        assert 'keep their CU position' in ' '.join(plan['changes'])
+        pos = ws.cu_positions()
+        assert pos['measured'] and pos['live']['sub-b'] == 48 and pos['draft']['sub-b'] == 48
+        # A sits in the middle: no gap is big enough for a much bigger B, so odr-dabmux restarts to
+        # pack everything again (the total still fits)
+        ws.discard()
+        def grow(p):
+            p.subchannel('sub-b').set('bitrate', '384')
+            p.subchannel('sub-b').set('protection', '1')
+        ws.edit(grow, 't', 'B up')
+        rc.layout = 'sub-b:0:72 sub-a:300:48 sub-spi:852:12'
+        ws._layout_cache = None
+        plan = ws.live_plan()
+        assert plan['mode'] == 'restart' and 'pack' in plan['why'], plan
     finally:
         rc.close()

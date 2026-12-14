@@ -99,6 +99,8 @@ def add_data_service(p: Project, data: dict):
     sc.append(Node('protection', str(data.get('protection') or 3)))
     _q(sc, 'inputuri', uri)
     sc.append(Node('inputproto', 'file'))
+    if data.get('startaddress'):
+        ops.set_start_address(sc, data['startaddress'])
     subs.append(sc)
 
     comp = Node(cuid, None, [])
@@ -123,7 +125,10 @@ def update_data_service(p: Project, key, data: dict):
     if data.get('service'):
         ops.update_fields(p.service(st['service_uid']), data['service'], ['label', 'shortlabel', 'id', 'ecc', 'pty', 'language'])
     if data.get('subchannel'):
-        ops.update_fields(p.subchannel(st['subchannel_uid']), data['subchannel'],
+        sc = p.subchannel(st['subchannel_uid'])
+        if 'startaddress' in data['subchannel']:
+            ops.set_start_address(sc, data['subchannel']['startaddress'])
+        ops.update_fields(sc, data['subchannel'],
                           ['type', 'bitrate', 'protection', 'protection-profile', 'inputuri', 'inputproto', 'id'])
     if data.get('component') and st['component_uid']:
         c = p.component(st['component_uid'])

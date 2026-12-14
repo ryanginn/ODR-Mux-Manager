@@ -74,6 +74,8 @@ def update_station(p: Project, key, data: dict):
         if 'type' in d and d['type'] != sc.get('type'):
             # switching MP2 <-> DAB+ also switches the protection profile default
             _switch_subch_type(sc, d['type'])
+        if 'startaddress' in d:
+            set_start_address(sc, d.pop('startaddress'))
         update_fields(sc, d, ['type', 'bitrate', 'id', 'protection', 'protection-profile', 'inputproto',
                               'inputuri', 'buffer-management', 'buffer', 'prebuffering', 'tist-delay',
                               'nonblock', 'zmq-buffer', 'zmq-prebuffering'])
@@ -95,6 +97,17 @@ def update_station(p: Project, key, data: dict):
         a.set('bitrate', str(data['subchannel']['bitrate']))
         prog.argv = a.to_argv()
     return fs
+
+
+def set_start_address(sc: Node, value):
+    """Fixed CU position of a subchannel (patched odr-dabmux): a CU number, 'end', or empty for automatic."""
+    v = str(value if value is not None else '').strip().lower()
+    if v and v != 'end' and not (v.isdigit() and 0 <= int(v) <= 863):
+        raise OpError('CU position: a CU number from 0 to 863, "end", or empty for automatic.')
+    if v:
+        sc.set('startaddress', v)
+    else:
+        sc.remove('startaddress')
 
 
 def _switch_subch_type(sc: Node, new_type: str):

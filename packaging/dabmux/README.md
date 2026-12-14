@@ -19,10 +19,24 @@ Adds one remote-control parameter to the `mux` module:
 * When a ZMQ input's bitrate changes, the frames it had buffered at the old size are dropped and it
   pre-buffers again (stock odr-dabmux stops with "Inconsistent ZMQ sizes" there). A frame of the
   wrong size in a ZMQ buffer is dropped with a warning instead of stopping the multiplexer.
+* Subchannels that stay keep their start address (CU) in the CIF. Removing a station leaves a gap
+  instead of moving everything after it; new or bigger subchannels take the lowest gap that fits.
+  When nothing fits, the change is rejected and the manager restarts odr-dabmux instead.
 * The ensemble id, ECC, transmission mode, FIG scheduler, outputs and the general and remotecontrol
   sections still need a restart.
 * If opening a new input fails half-way, odr-dabmux exits, so supervisor starts it again with the
   new config. That is the same as a normal restart.
+
+It also adds, for subchannels:
+
+    startaddress 800          start at this CU (0 to 863)
+    startaddress end          sit flush with the end of the CIF (e.g. SPI)
+
+Pinned subchannels are placed first, then `end` ones from the top down, then the rest in the
+lowest free gap, in file order. Without `startaddress` the layout is the usual one. A stock
+odr-dabmux ignores the setting.
+
+    get mux layout            uid:start:size (in CU) of each subchannel on air
 
 It applies to ODR-DabMux 5.5.0, 5.5.1 and the `next` branch. The builder tries newer releases too
 (with a 3-way merge when needed). When a patch doesn't fit, nothing is changed, and the manager

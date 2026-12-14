@@ -176,11 +176,56 @@ class Workspace:
                 if has:
                     plan.update(live=True, mode='reconfigure', commands=[('mux', 'reconfigure', 1)],
                                 changes=['the running odr-dabmux loads the new config (no restart)'], why='')
+                    on_air = self.on_air_layout(live)
+                    try:
+                        new = draft.cu_layout({k: v[0] for k, v in on_air.items()}) if on_air else {}
+                    except ValueError as e:
+                        plan.update(live=False, mode='restart',
+                                    why=f'{e}: odr-dabmux restarts to pack the subchannels again')
+                    else:
+                        moved = [k for k, (st, _) in new.items() if on_air and k in on_air and on_air[k][0] != st]
+                        plan['moves'] = [f'{k}: CU {on_air[k][0]} → {new[k][0]}' for k in moved]
+                        plan['changes'].append('subchannels that stay keep their CU position' if not moved
+                                               else 'moves ' + ', '.join(plan['moves']))
                 else:
                     plan['why'] += '; the running odr-dabmux has no live reconfiguration (Settings → odr-dabmux)'
             else:
                 plan['why'] += f'; {why}' if plan['why'] else why
         return plan
+
+    def on_air_layout(self, live: Optional[Project] = None, max_age: float = 3.0) -> Optional[dict]:
+        """{subchannel uid: (start, size)} from the running (patched) odr-dabmux, or None."""
+        now = time.time()
+        cached = getattr(self, '_layout_cache', None)
+        if cached and now - cached[0] < max_age:
+            return cached[1]
+        res = None
+        try:
+            rc = livectl.RemoteControl.from_project(live or self.live(), self.cfg)
+            if rc is not None:
+                rc.timeout = 1.0
+                res = rc.layout() or None
+        except Exception:
+            res = None
+        self._layout_cache = (now, res)
+        return res
+
+    def cu_positions(self) -> dict:
+        """CU positions for the bars: what is on air (or how odr-dabmux would pack the live files)
+        and where the draft's subchannels will go."""
+        live = self.live()
+        on_air = self.on_air_layout(live)
+        try:
+            live_pos = on_air or live.cu_layout()
+        except ValueError:
+            live_pos = {}
+        out = {'live': {k: v[0] for k, v in live_pos.items()}, 'measured': bool(on_air)}
+        if self.has_draft():
+            try:
+                out['draft'] = {k: v[0] for k, v in self.draft().cu_layout(out['live'] if on_air else None).items()}
+            except ValueError as e:
+                out['draft'], out['draft_error'] = {}, str(e)
+        return out
 
     def send_live(self, project: Project, commands) -> List[str]:
         rc = livectl.RemoteControl.from_project(project, self.cfg)
@@ -269,6 +314,7 @@ class Workspace:
             stop_ops = [op['name'] for op in self._draft.get('fs', []) if op.get('op') == 'stop_program']
             self._draft = None
             self._save_draft()
+            self._layout_cache = None
             # 4. reload processes
             ok, msg = True, 'Applied.'
             live_done = False
