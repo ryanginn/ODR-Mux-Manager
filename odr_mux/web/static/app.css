@@ -584,3 +584,9 @@ details summary { cursor: pointer; padding: 6px 0; }
 .dynpty-rule { gap: 8px; align-items: center; }
 .dynpty-rule .grow input { width: 100%; }
 .dynpty-rule select { width: auto; min-width: 180px; }
+
+/* linking */
+.link-row { align-items: end; }
+details.advanced { border: 1px solid var(--border); border-radius: 10px; padding: 12px 16px; }
+details.advanced > summary { cursor: pointer; }
+details.advanced[open] > summary { margin-bottom: 12px; }

@@ -1,6 +1,7 @@
 """JSON API."""
 from __future__ import annotations
 
+import json
 import os
 import re
 import stat
@@ -13,6 +14,7 @@ from .. import __version__, capabilities, checker, config as cfgmod, db, ops, re
 from ..cu import TOTAL_CU, UEP_TABLE, MP2_BITRATES_48K, MP2_BITRATES_24K
 from ..encoders import Args
 from ..infofile import parse_int
+from .. import linkage
 from ..project import Project, merge_json, find_mux_files, find_supervisor_files
 from ..secrets import mask, has_secret
 from . import (ApiError, COOKIE, ROLES, allowed_stations, audit, client_ip, current_user, is_editor, is_viewer,
@@ -390,11 +392,99 @@ def get_station(sid):
 @require('editor')
 def put_station(sid):
     data = json_body()
-    _edit(lambda p: ops.update_station(p, sid, data), f'edit station {sid}')
     new = data.get('service', {}).get('id') and _norm_sid(data['service']['id']) or sid
+
+    def fn(p):
+        links = linkage.read_stations(p).get(sid)
+        res = ops.update_station(p, sid, data)
+        try:
+            linkage.move_station(p, sid, new, links)
+        except linkage.LinkError as e:
+            raise ApiError(f'Linking: {e}')
+        return res
+    _edit(fn, f'edit station {sid}')
     if new != sid and dyn():
         dyn().rename(sid, new)
     return get_station(new)
+
+
+# ---------------------------------------------------------------- simple linking
+def _other_mux_labels() -> dict:
+    try:
+        return json.loads((Path(cfg()['state_dir']) / 'other_muxes.json').read_text())
+    except (FileNotFoundError, ValueError, KeyError):
+        return {}
+
+
+@bp.get('/api/linkage')
+@require('viewer')
+def get_linkage():
+    _need_project()
+    r = linkage.read(ws().draft())
+    labels = _other_mux_labels()
+    for m in r['muxes']:
+        m['label'] = labels.get(m['eid'], '')
+    r['channels'] = [c for c, _ in linkage.DAB_CHANNELS]
+    return jsonify(r)
+
+
+@bp.put('/api/linkage/muxes')
+@require('editor')
+def put_linkage_muxes():
+    _need_project()
+    muxes = json_body().get('muxes') or []
+    if not isinstance(muxes, list) or len(muxes) > 64:
+        raise ApiError('Send a list of up to 64 multiplexes.')
+
+    def fn(p):
+        try:
+            linkage.set_muxes(p, muxes)
+        except linkage.LinkError as e:
+            raise ApiError(str(e))
+        return []
+    _edit(fn, 'edit other multiplexes')
+    labels = {}
+    for m in muxes:
+        n = linkage._hx(m.get('eid'))
+        if n is not None:
+            labels[f'0x{n:04X}'] = str(m.get('label') or '')[:40]
+    from ..config import atomic_write
+    atomic_write(Path(cfg()['state_dir']) / 'other_muxes.json', json.dumps(labels), mode=0o640)
+    return get_linkage()
+
+
+@bp.post('/api/linkage/adopt')
+@require('editor')
+def adopt_linkage():
+    _need_project()
+    out = {}
+
+    def fn(p):
+        try:
+            out['done'] = linkage.adopt(p)
+        except linkage.LinkError as e:
+            raise ApiError(str(e))
+        return []
+    _edit(fn, 'convert linking to the simple editor')
+    r = get_linkage().get_json()
+    r['converted'] = out.get('done', [])
+    return jsonify(r)
+
+
+@bp.put('/api/stations/<sid>/linkage')
+@require('editor')
+def put_station_linkage(sid):
+    _need_project()
+    data = json_body()
+
+    def fn(p):
+        try:
+            linkage.set_station(p, sid, data)
+        except linkage.LinkError as e:
+            raise ApiError(str(e))
+        return []
+    _edit(fn, f'station {sid}: linking')
+    return get_linkage()
 
 
 # ---------------------------------------------------------------- dynamic PTY

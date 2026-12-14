@@ -313,6 +313,8 @@ def _remove_station(p: Project, s: dict, fs: List[dict], stamp: str):
     for ls in list(lk.children if lk is not None and lk.children else []):
         if ls.get('keyservice') == svc_uid:
             lk.remove(ls)
+    from .linkage import remove_station as _rm_links
+    _rm_links(p, s['id'])
     ens = p.sec('ensemble')
     an = ens.child('announcements') if ens is not None else None
     for cl in list(an.children if an is not None and an.children else []):

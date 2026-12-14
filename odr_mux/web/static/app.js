@@ -1098,6 +1098,7 @@ async function stationDetail(root, id, tab) {
   const tabs = [["service", "Service", "radio"], ["audio", "Subchannel", "layers"]];
   if (s.kind === "audio") tabs.push(["encoder", "Encoder & feed", "volume"]);
   if (s.encoder && s.pad_program) tabs.push(["pad", "DLS & slides", "image"]);
+  if (s.service_uid && s.kind !== "data") tabs.push(["linking", "Linking", "link"]);
   tabs.push(["components", "Components", "braces"]);
   if (s.issues.length) tabs.push(["issues", `Issues (${s.issues.length})`, "alert"]);
   const tabBar = h("div", { class: "tabs" }, tabs.map(([k, l, ic]) => h("button", { class: k === tab ? "on" : "", onclick: () => { location.hash = `#/stations/${encodeURIComponent(id)}/${k}`; } }, icon(ic), l)));
@@ -1130,6 +1131,7 @@ async function stationDetail(root, id, tab) {
         announcements: { types: ANN.filter((a, i) => annBoxes[i].box.checked), clusters: clusters.value } } }))),
       s.service_uid ? dynPtyCard(id, ro) : null);
   }
+  if (tab === "linking") put(body, stationLinkCard(id, s, ro));
   if (tab === "audio") {
     const type = sc.type;
     const bitrate = inp(sc.bitrate, { type: "number", min: 8, max: 384, step: 8, disabled: ro });
@@ -1419,13 +1421,34 @@ async function pageLinking(root) {
     add: () => ({}),
     render: (k, o) => h("div", { class: "grid-2" }, field("SId", bind(o, "id", inp(o.id, { class: "mono", disabled: ro }))),
       field("Other ensembles (EIds, comma separated)", bind(o, "other_ensembles", inp(o.other_ensembles || "", { class: "mono", disabled: ro })))) });
-  put(root, h("div", { class: "page-head" }, h("div", null, h("h1", null, "Linking & frequency information"), h("p", null, "Tell receivers where else each service can be heard (FM, other DAB muxes)."))),
+  const L = await api("GET", "/api/linkage");
+  const stByKey = Object.fromEntries(st.stations.map((x) => [x.id, x]));
+  const linked = Object.entries(L.stations).filter(([k, v]) => (v.fm && v.fm.length) || (v.dab && v.dab.length) || v.pi);
+  const adopt = L.adoptable || [];
+  const muxName = (eid) => { const m = L.muxes.find((x) => x.eid === eid); return m && m.label ? m.label : eid; };
+  put(root, h("div", { class: "page-head" }, h("div", null, h("h1", null, "Linking & frequency information"), h("p", null, "Tell receivers where else each service can be heard (FM, other DAB muxes). Set it per station on the station's Linking tab."))),
+    adopt.length && !ro ? h("div", { class: "banner amber" }, icon("info"), h("div", { class: "grow" },
+      h("b", null, "Hand-made entries can move to the simple editor. "), "They are rewritten into the same information, under names starting with mm-:",
+      h("ul", { class: "small" }, adopt.map((a) => h("li", null, a.text)))),
+      btn("Convert", { cls: "primary", onclick: async () => { try { const r = await api("POST", "/api/linkage/adopt", {}); toast(`Converted ${r.converted.length} entr${r.converted.length === 1 ? "y" : "ies"}. Review under Changes, then Apply.`, "ok"); pokeStatus(); route(); } catch (e) { /* toasted */ } } })) : null,
+    otherMuxCard(L, ro),
+    h("div", { class: "section-gap" }), h("h2", null, "Stations"),
+    h("div", { class: "card" }, h("div", { class: "table-wrap" }, h("table", null,
+      h("thead", null, h("tr", null, h("th", null, "Station"), h("th", null, "FM"), h("th", null, "Also on"), h("th", null, "LSN"))),
+      h("tbody", null, linked.length ? linked.map(([k, v]) => h("tr", { class: "click", onclick: () => { location.hash = `#/stations/${k}/linking`; } },
+        h("td", null, (stByKey[k] || {}).label || k), h("td", { class: "small mono" }, v.fm.length ? `${v.pi || ""} · ${v.fm.join(" ")}` : "—"),
+        h("td", { class: "small" }, v.dab.length ? v.dab.map((x) => x.eid ? muxName(x.eid) + (x.sid ? ` (${x.sid})` : "") : `SId ${x.sid}`).join(", ") : "—"),
+        h("td", { class: "mono small" }, v.lsn || ""))) :
+        h("tr", null, h("td", { colspan: 4, class: "muted" }, "No station has linking yet. Open a station → Linking.")))))),
+    h("div", { class: "section-gap" }),
+    h("details", { class: "advanced" }, h("summary", null, h("b", null, "Advanced: all entries as written to the mux file")),
+    h("p", { class: "small muted" }, "Entries named mm-… are written by the simple editor above and on the stations' Linking tabs; edits to them here are overwritten the next time those are saved."),
     h("h2", null, "Service linking (FIG 0/6)"), linkEditor,
     ro ? null : h("div", { class: "row" }, h("span", { class: "spacer" }), btn("Save linking", { cls: "primary", onclick: () => saveSection("linking", linking) })),
     h("div", { class: "section-gap" }), h("h2", null, "Frequency information (FIG 0/21)"), fiEditor,
     ro ? null : h("div", { class: "row" }, h("span", { class: "spacer" }), btn("Save frequency information", { cls: "primary", onclick: () => saveSection("frequency_information", fi) })),
     h("div", { class: "section-gap" }), h("h2", null, "Services in other ensembles (FIG 0/24)"), othEditor,
-    ro ? null : h("div", { class: "row" }, h("span", { class: "spacer" }), btn("Save other ensembles", { cls: "primary", onclick: () => saveSection("other-services", oth) })));
+    ro ? null : h("div", { class: "row" }, h("span", { class: "spacer" }), btn("Save other ensembles", { cls: "primary", onclick: () => saveSection("other-services", oth) }))));
 }
 
 /* ============================== announcements ============================== */
@@ -1697,6 +1720,80 @@ async function withProgress(title, promise) {
   };
   tick();
   try { return await promise; } finally { stop = true; back.remove(); }
+}
+
+/* simple linking: FM + other DAB multiplexes per station (generates linking / FI / other-services) */
+function stationLinkCard(id, s, ro) {
+  const el = h("div", { class: "stack" }, h("p", { class: "muted" }, "Loading…"));
+  (async () => {
+    const L = await api("GET", "/api/linkage");
+    const d = L.stations[id] || { pi: null, fm: [], same: true, dab: [], lsn: null };
+    const sidHex = String((s.service || {}).id || "").replace(/^0x/i, "").toUpperCase();
+    const pi = inp(d.pi || "", { class: "mono", placeholder: sidHex.length <= 4 ? "0x" + sidHex.padStart(4, "0") + " (the SId)" : "0x…", disabled: ro });
+    const piEcc = inp(d.pi_ecc || "", { class: "mono", placeholder: "same as the service", disabled: ro });
+    const fm = inp((d.fm || []).join(" "), { class: "mono", placeholder: "87.6 101.4 105.2", disabled: ro });
+    const same = toggle("FM and the other multiplexes carry the same programme (hard link: receivers may switch without asking)", d.same !== false, { disabled: ro });
+    const lsn = inp(d.lsn || "", { class: "mono", placeholder: "automatic", disabled: ro });
+    const muxOpts = [["", "— no multiplex, link by SId only —"], ...L.muxes.map((m) => [m.eid, `${m.label ? m.label + " · " : ""}${m.eid} · ${m.channels.join(", ")}`])];
+    const rows = h("div", { class: "stack" });
+    const addRow = (x = {}) => {
+      const mx = sel(x.eid || (L.muxes[0] ? L.muxes[0].eid : ""), muxOpts, { disabled: ro });
+      const sid = inp(x.sid || "", { class: "mono", placeholder: "same SId", disabled: ro });
+      const ecc = inp(x.ecc || "", { class: "mono", placeholder: "same ECC", disabled: ro });
+      const row = h("div", { class: "grid-4 link-row" }, field("Multiplex", mx), field("SId there", sid), field("ECC there", ecc),
+        ro ? h("span") : h("div", { class: "field" }, h("label", null, " "), btn("Remove", { cls: "ghost sm", icon: "trash", onclick: () => { row.remove(); DIRTY.add(saveBtn); } })));
+      row._get = () => ({ eid: mx.value || null, sid: sid.value || null, ecc: ecc.value || null });
+      rows.appendChild(row);
+    };
+    (d.dab || []).forEach(addRow);
+    const saveBtn = btn("Save linking", { cls: "primary", onclick: async () => {
+      try {
+        await api("PUT", `/api/stations/${encodeURIComponent(id)}/linkage`, { pi: pi.value, pi_ecc: piEcc.value, fm: fm.value, same: same.box.checked, lsn: lsn.value,
+          dab: [...rows.children].map((r) => r._get()) });
+        toast("Saved to the draft. Linking changes go on air without a restart when you Apply.", "ok"); pokeStatus(); route();
+      } catch (e) { /* toasted */ }
+    } });
+    const manual = Object.values(L.manual || {}).reduce((n, a) => n + a.length, 0);
+    put(clear(el),
+      manual ? h("div", { class: "banner amber" }, icon("alert"), h("div", { class: "grow" }, `The mux also has ${manual} hand-made linking entr${manual === 1 ? "y" : "ies"}. `,
+        h("a", { href: "#/linking" }, "See Linking & FI"), " to convert them, so everything for this station shows here.")) : null,
+      h("div", { class: "card card-pad stack" }, h("h3", null, "FM"),
+        h("p", { class: "small muted" }, "Where this station is on FM. Receivers use it to follow the station when DAB fades out."),
+        h("div", { class: "grid-3" }, field("PI code", pi), field("FM frequencies (MHz)", fm, { hint: "Separated by spaces. Empty = not on FM." }), field("PI country (ECC)", piEcc, { hint: "Only if FM is in another country." }))),
+      h("div", { class: "card card-pad stack" }, h("h3", null, "Other DAB multiplexes"),
+        h("p", { class: "small muted" }, "Other multiplexes that carry this station. Pick the multiplex (its channels are sent too); fill in SId/ECC only when they differ there."),
+        L.muxes.length ? null : h("div", { class: "banner" }, icon("info"), h("div", { class: "grow" }, "Add the other multiplexes on the ", h("a", { href: "#/linking" }, "Linking & FI"), " page first.")),
+        rows, ro ? null : h("div", null, btn("Add multiplex", { cls: "ghost sm", icon: "plus", onclick: () => addRow({}) }))),
+      h("div", { class: "card card-pad stack" }, same.el,
+        h("div", { class: "grid-3" }, field("Linkage set number", lsn, { hint: "12-bit, must be unique in your country. Empty = pick a free one." }))),
+      ro ? null : h("div", { class: "row" }, h("span", { class: "spacer" }), saveBtn));
+  })();
+  return el;
+}
+
+/* the list of other DAB multiplexes, shared by every station */
+function otherMuxCard(L, ro) {
+  const rows = h("div", { class: "stack" });
+  const chanList = "dab-channels";
+  const addRow = (m = {}) => {
+    const label = inp(m.label || "", { placeholder: "e.g. Regional mux", maxlength: 40, disabled: ro });
+    const eid = inp(m.eid || "", { class: "mono", placeholder: "0xCFCB", disabled: ro });
+    const ch = inp((m.channels || []).join(" "), { class: "mono", placeholder: "5A 11C", list: chanList, disabled: ro });
+    const adj = toggle("Neighbouring area", m.adjacent !== false, { disabled: ro });
+    const row = h("div", { class: "grid-4 link-row" }, field("Name", label), field("EId", eid), field("Channels", ch),
+      h("div", { class: "field" }, h("label", null, " "), h("div", { class: "row" }, adj.el, ro ? null : btn("Remove", { cls: "ghost sm", icon: "trash", onclick: () => { row.remove(); DIRTY.add(saveBtn); } }))));
+    row._get = () => ({ label: label.value, eid: eid.value, channels: ch.value.trim().split(/[\s,]+/).filter(Boolean).map((c) => c.toUpperCase()), adjacent: adj.box.checked });
+    rows.appendChild(row);
+  };
+  L.muxes.forEach(addRow);
+  const saveBtn = btn("Save multiplexes", { cls: "primary", onclick: async () => {
+    try { await api("PUT", "/api/linkage/muxes", { muxes: [...rows.children].map((r) => r._get()) }); toast("Saved to the draft. Apply when ready.", "ok"); pokeStatus(); route(); } catch (e) { /* toasted */ }
+  } });
+  return h("div", { class: "card card-pad stack" }, h("h3", null, "Other DAB multiplexes"),
+    h("p", { class: "small muted" }, "Neighbouring or overlapping multiplexes. Their channels are broadcast as frequency information; on each station's Linking tab you tick which of them also carry it."),
+    h("datalist", { id: chanList }, (L.channels || []).map((c) => h("option", { value: c }))),
+    rows.children.length || !ro ? rows : h("p", { class: "muted" }, "None."),
+    ro ? null : h("div", { class: "row" }, btn("Add multiplex", { cls: "ghost sm", icon: "plus", onclick: () => addRow() }), h("span", { class: "spacer" }), saveBtn));
 }
 
 /* dynamic PTY: the manager polls a JSON API and sets the PTY on air */

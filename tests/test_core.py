@@ -752,3 +752,42 @@ def test_dynpty_poll_sets_pty_on_air(tmp_path):
     finally:
         rc.close()
         srv.shutdown()
+
+
+# ------------------------------------------------------------------ simple linking
+def test_simple_linking_generates_and_adopts():
+    from odr_mux import linkage
+    p = Project.load(MPBNL, MPBNL / 'conf.mux', [])
+    r = linkage.read(p)
+    assert {a['key'] for a in r['adoptable']} >= {'fi-dab-cfcb', '2491', '2492'}
+    linkage.adopt(p)
+    r = linkage.read(p)
+    assert not any(r['manual'].values()) and not r['adoptable']
+    assert r['muxes'][0]['eid'] == '0xCFCB' and r['muxes'][0]['channels'] == ['5A']
+    s1 = r['stations']['2491']
+    assert s1['lsn'] == '0x491' and s1['fm'][:2] == ['98.2', '97.4']
+    assert s1['dab'] == [{'eid': None, 'sid': 'C249', 'ecc': '0xE1'}]
+    # tick the other multiplex for station 2492, with its own SId there
+    linkage.set_station(p, '2492', {'fm': '94.6, 94.9', 'dab': [{'eid': '0xCFCB'}, {'eid': '0xCFCB', 'sid': '0xC250'}]})
+    s2 = linkage.read(p)['stations']['2492']
+    assert sorted((d['eid'], d['sid'] or '') for d in s2['dab']) == [('0xCFCB', ''), ('0xCFCB', 'C250')]
+    os_ = p.sec('other-services')
+    assert os_.child('mm-2492-2492').get('other_ensembles') == '0x2EA1,0xCFCB'   # own EId first: we carry it too
+    assert p.sec('linking').child('mm-2492').find('list.dab-c250').get('id') == '0xC250'
+    with pytest.raises(linkage.LinkError):
+        linkage.set_station(p, '2492', {'fm': '120.5'})
+    with pytest.raises(linkage.LinkError):
+        linkage.set_station(p, '2492', {'dab': [{'eid': '0x9999'}]})
+    # removing the multiplex drops it from the stations
+    linkage.set_muxes(p, [])
+    assert linkage.read(p)['stations']['2492']['dab'] == [{'eid': None, 'sid': 'C250', 'ecc': None}]
+    # SId change keeps the station's entries
+    links = linkage.read_stations(p)['2492']
+    p.service('srv-02').set('id', '0x2500')
+    linkage.move_station(p, '2492', '2500', links)
+    assert p.sec('linking').child('mm-2500') and not p.sec('linking').child('mm-2492')
+    assert p.sec('frequency_information').child('mm-fm-2500').get('pi_code') == '0x2492'
+    if _DABMUX:
+        from odr_mux.validate import check_with_dabmux
+        v = check_with_dabmux(p.mux.dumps(), _DABMUX)
+        assert v['ok'], v
