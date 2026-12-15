@@ -75,12 +75,16 @@ def cmd_serve(args):
     sched = Scheduler(ws, cfg, make_precheck(ws, cfg))
     from .tone import ToneService
     tones = ToneService(ws, cfg)
+    from .dabmuxwatch import AutoRestart
+    autorestart = AutoRestart(ws, cfg)
     if not args.no_monitor:
         dyn.start()
         sched.start()
         tones.start()
+    autorestart.start()
     app = create_app(cfg, ws, mon, dyn, sched)
     app.config['TONES'] = tones
+    app.config['DABMUX_RESTART'] = autorestart
     from cheroot import wsgi
     server = wsgi.Server((cfg['bind'], int(cfg['port'])), app, numthreads=16, request_queue_size=64)
     print(f'ODR Mux Manager listening on {cfg["bind"]}:{cfg["port"]}', file=sys.stderr)
@@ -93,6 +97,7 @@ def cmd_serve(args):
         dyn.stop()
         sched.stop()
         tones.stop()
+        autorestart.stop()
         server.stop()
 
 

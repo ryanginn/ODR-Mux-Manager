@@ -1361,3 +1361,44 @@ def test_features_report_shared_components():
     assert rc.features()['shared_components'] is True
     rc.modules = lambda: {'mux': ['reconfigure']}
     assert rc.features()['shared_components'] is False
+
+
+def test_dabmux_restarts_after_ui_build(tmp_path):
+    import json as _j
+    import time as _t
+    from odr_mux.dabmuxwatch import AutoRestart
+
+    class WS:
+        configured = True
+        restarts = 0
+
+        def restart_dabmux(self):
+            WS.restarts += 1
+            return ['restarted odr-dabmux (supervisor)']
+    status = tmp_path / 'dabmux.json'
+    ar = AutoRestart(WS(), {'state_dir': str(tmp_path)}, str(status))
+    assert ar.tick() is None                                   # nothing armed: nothing happens
+    ar.arm('build')
+    t0 = ar.armed()['at']
+    (tmp_path / 'update-request').write_text('dabmux-build\n')
+    assert ar.tick() == 'waiting'                              # updater hasn't picked it up
+    (tmp_path / 'update-request').unlink()
+    status.write_text(_j.dumps({'state': 'idle', 'message': 'old', 'updated_at': t0 - 5}))
+    assert ar.tick() == 'waiting'                              # status is from before the request
+    status.write_text(_j.dumps({'state': 'running', 'message': 'Building…', 'updated_at': t0 + 1}))
+    assert ar.tick() == 'waiting' and WS.restarts == 0
+    status.write_text(_j.dumps({'state': 'idle', 'message': 'odr-dabmux 5.5.1-mm1 is installed.', 'updated_at': t0 + 2}))
+    assert ar.tick() == 'restarted' and WS.restarts == 1
+    assert ar.armed() is None and ar.result()['ok']
+    assert ar.tick() is None and WS.restarts == 1              # only once
+    # a failed build restarts nothing
+    ar.arm('build')
+    status.write_text(_j.dumps({'state': 'error', 'message': 'make failed', 'updated_at': _t.time() + 1}))
+    assert ar.tick() == 'failed' and WS.restarts == 1 and not ar.result()['ok']
+    # built but not activated: nothing to restart
+    ar.arm('build')
+    status.write_text(_j.dumps({'state': 'idle', 'message': 'Built x (not activated).', 'updated_at': _t.time() + 1}))
+    assert ar.tick() == 'skipped' and WS.restarts == 1
+    # a marker that never gets an answer is dropped after a few hours
+    ar.arm('build')
+    assert ar.tick(now=_t.time() + 4 * 3600) == 'expired' and ar.armed() is None
