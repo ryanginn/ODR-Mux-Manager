@@ -373,12 +373,22 @@ tr.click:hover td { background: var(--card-2); }
 .code .copy { position: absolute; top: 8px; right: 8px; }
 
 /* ---------- modal ---------- */
-.modal-back { position: fixed; inset: 0; background: var(--backdrop); backdrop-filter: blur(3px); z-index: 50; display: grid; place-items: center; padding: 20px; animation: fade .12s; }
-.modal { background: var(--card); border: 1px solid var(--border-strong); border-radius: 14px; width: 560px; max-width: 100%; max-height: calc(100vh - 40px); display: flex; flex-direction: column; box-shadow: var(--shadow); }
+.modal-back { position: fixed; inset: 0; background: var(--backdrop); backdrop-filter: blur(3px); z-index: 50; display: grid; grid-template-columns: minmax(0, 1fr); place-items: center; padding: 20px; animation: fade .12s; }
+.modal { background: var(--card); border: 1px solid var(--border-strong); border-radius: 14px; width: 560px; max-width: 100%; min-width: 0; max-height: calc(100vh - 40px); max-height: calc(100dvh - 40px); display: flex; flex-direction: column; box-shadow: var(--shadow); }
 .modal.wide { width: 860px; }
 .modal-head { display: flex; align-items: center; gap: 10px; padding: 16px 20px; border-bottom: 1px solid var(--border); }
 .modal-body { padding: 20px; overflow-y: auto; }
-.modal-foot { padding: 14px 20px; border-top: 1px solid var(--border); display: flex; gap: 10px; justify-content: flex-end; }
+.modal-foot { padding: 14px 20px; border-top: 1px solid var(--border); display: flex; flex-wrap: wrap; gap: 10px; justify-content: flex-end; }
+.modal-head h2, .modal-head h3 { min-width: 0; overflow-wrap: anywhere; }
+@media (max-width: 600px) {
+  .modal-back { padding: 8px; }
+  .modal { max-height: calc(100dvh - 16px); border-radius: 12px; }
+  .modal-head { padding: 12px 14px; }
+  .modal-body { padding: 14px; }
+  .modal-foot { padding: 10px 14px; }
+  .modal .grid-2, .modal .grid-3 { grid-template-columns: minmax(0, 1fr); }
+  .modal .grid-3 > [style*="span"] { grid-column: auto !important; }
+}
 @keyframes fade { from { opacity: 0; } }
 
 .fs-path { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; font-family: var(--mono); font-size: 12.5px; margin-bottom: 10px; }
