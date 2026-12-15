@@ -22,7 +22,7 @@ from .infofile import parse_int
 from .textfix import check_label
 from .config import atomic_write
 
-ACTION_TYPES = ('label', 'pty', 'source', 'bitrate', 'offair', 'onair')
+ACTION_TYPES = ('label', 'pty', 'source', 'bitrate', 'offair', 'onair', 'own', 'share')
 GRACE = 15 * 60          # an event without an end still starts this long after its time (manager restarted)
 HISTORY = 200
 _HHMM = re.compile(r'^([01]\d|2[0-3]):([0-5]\d)$')
@@ -66,6 +66,11 @@ def _action(a: dict, i: int) -> dict:
         if not src:
             raise ScheduleError(f'Action {i}: enter the source (URL or device).')
         out['input'] = src[:2000]
+    elif t == 'share':
+        w = str(a.get('with') or '').strip()
+        if not w or w == st:
+            raise ScheduleError(f'Action {i}: choose the station whose audio it carries.')
+        out['with'] = w
     return out
 
 
@@ -107,7 +112,7 @@ def validate(ev: dict) -> dict:
     out['actions'] = [_action(a, i + 1) for i, a in enumerate(acts)]
     seen = set()
     for a in out['actions']:
-        k = (a['type'] if a['type'] not in ('offair', 'onair') else 'air', a['station'])
+        k = ({'offair': 'air', 'onair': 'air', 'own': 'audio', 'share': 'audio'}.get(a['type'], a['type']), a['station'])
         if k in seen:
             raise ScheduleError(f'Two actions change the same thing on station {a["station"]}.')
         seen.add(k)
@@ -165,9 +170,18 @@ def _station(p, key):
 def snapshot(p, actions: List[dict]) -> List[dict]:
     """Actions that put back what the given actions change, in the order to run them."""
     offair = {o['id'] for o in ops.offair_stations(p)}
+    shared = {o['id']: o['with'] for o in ops.shared_stations(p)}
     rev = []
     for a in actions:
         t, key = a['type'], a['station']
+        if t == 'own':
+            if key in shared:
+                rev.append({'type': 'share', 'station': key, 'with': shared[key]})
+            continue
+        if t == 'share':
+            if key not in shared and p.station(key):
+                rev.append({'type': 'own', 'station': key})
+            continue
         if t == 'offair':
             if key not in offair:
                 rev.append({'type': 'onair', 'station': key})
@@ -177,6 +191,12 @@ def snapshot(p, actions: List[dict]) -> List[dict]:
                 rev.append({'type': 'offair', 'station': key})
             continue
         st = p.station(key)
+        if not st and key in shared:
+            # its service is on air: read it as it would be with its own audio
+            import copy
+            q = copy.deepcopy(p)
+            ops.put_on_air(q, key, check=False)
+            st = q.station(key)
         if not st:
             continue   # off air: nothing to put back
         if t == 'label':
@@ -203,20 +223,38 @@ def run_actions(p, actions: List[dict]):
             if any(o['id'] == key for o in ops.offair_stations(p)):
                 ops.put_on_air(p, key)
             continue
-        st = _station(p, key)
-        if t == 'label':
-            svc = {'label': a['label']}
-            if a.get('shortlabel'):
-                svc['shortlabel'] = a['shortlabel']
-            elif st.get('shortlabel'):
-                svc['shortlabel'] = None
-            fs += ops.update_station(p, key, {'service': svc}) or []
-        elif t == 'pty':
-            fs += ops.update_station(p, key, {'service': {'pty': str(a['pty'])}}) or []
-        elif t == 'bitrate':
-            fs += ops.update_station(p, key, {'subchannel': {'bitrate': str(a['bitrate'])}}) or []
-        elif t == 'source':
-            fs += ops.update_station(p, key, {'encoder': {'input': a['input']}}) or []
+        if t == 'own':
+            if any(o['id'] == key for o in ops.shared_stations(p)):
+                ops.put_on_air(p, key)
+            continue
+        if t == 'share':
+            if not any(o['id'] == key for o in ops.shared_stations(p)):
+                ops.share_audio(p, key, a['with'], time.strftime('%Y-%m-%d %H:%M') + ' (schedule)')
+            continue
+        if not p.station(key) and any(o['id'] == key for o in ops.shared_stations(p)):
+            fs += ops.edit_off_air(p, key, lambda q, a=a: _run_one(q, a)) or []
+        else:
+            fs += _run_one(p, a)
+    return fs
+
+
+def _run_one(p, a: dict) -> list:
+    t, key = a['type'], a['station']
+    fs = []
+    st = _station(p, key)
+    if t == 'label':
+        svc = {'label': a['label']}
+        if a.get('shortlabel'):
+            svc['shortlabel'] = a['shortlabel']
+        elif st.get('shortlabel'):
+            svc['shortlabel'] = None
+        fs += ops.update_station(p, key, {'service': svc}) or []
+    elif t == 'pty':
+        fs += ops.update_station(p, key, {'service': {'pty': str(a['pty'])}}) or []
+    elif t == 'bitrate':
+        fs += ops.update_station(p, key, {'subchannel': {'bitrate': str(a['bitrate'])}}) or []
+    elif t == 'source':
+        fs += ops.update_station(p, key, {'encoder': {'input': a['input']}}) or []
     return fs
 
 
@@ -227,7 +265,9 @@ def describe(a: dict) -> str:
             'bitrate': lambda: f'{k}: {a.get("bitrate")} kbps',
             'source': lambda: f'{k}: source switched',
             'offair': lambda: f'{k}: off air',
-            'onair': lambda: f'{k}: on air'}[t]()
+            'onair': lambda: f'{k}: on air',
+            'own': lambda: f'{k}: own audio (opt-out)',
+            'share': lambda: f'{k}: carries {a.get("with")}\'s audio'}[t]()
 
 
 def _fmt(ts) -> Optional[str]:

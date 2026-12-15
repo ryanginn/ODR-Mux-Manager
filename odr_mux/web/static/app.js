@@ -1035,7 +1035,35 @@ async function pageStations(root, parts) {
       h("thead", null, h("tr", null, ["#", "Station", "Codec", "Protection", "CU", "Feed", "Port", "Tag", isEditor() ? "" : null].filter((x) => x !== null).map((x) => h("th", null, x)))), tbody))),
     d.orphans && d.orphans.length ? h("div", { class: "banner amber mt" }, icon("alert"), `Services without a component (not broadcast): ${d.orphans.join(", ")}`) : null,
     data.length ? h("p", { class: "small muted mt" }, `${data.length} data service(s) are managed under `, h("a", { href: "#/data" }, "Data services"), ".") : null,
-    offAirCard(d.offair || []));
+    sharedCard(d.shared || []), offAirCard(d.offair || []));
+}
+
+async function shareDialog(s) {
+  const d = await api("GET", "/api/stations");
+  const hosts = d.stations.filter((x) => x.kind === "audio" && x.id !== s.id);
+  if (!hosts.length) { toast("There is no other audio station to share with."); return; }
+  const host = sel(hosts[0].id, hosts.map((x) => [x.id, `${x.label} · ${x.id}`]));
+  const m = modal({ title: `${s.label || s.id}: carry another station's audio`, body: h("div", { class: "stack" },
+    h("p", null, "Its service stays on air with its own name and SId, but carries the chosen station's audio, the way a regional service does outside its opt-outs. Its own subchannel and encoders are kept ready, and its CU are freed."),
+    field("Carry the audio of", host),
+    h("p", { class: "small muted" }, "Give it its own audio again with Own audio on this page, or for a while every day with a Regional opt-out on the Schedule page. Staged as a change: nothing happens on air until you Apply.")),
+    foot: [btn("Cancel", { onclick: () => m.close() }), btn("Share audio", { cls: "primary", onclick: async () => {
+      try { await api("POST", `/api/stations/${encodeURIComponent(s.id)}/share`, { with: host.value }); m.close(); toast("Staged. Apply under Changes.", "ok"); pokeStatus(); route(); } catch (e) { /* toasted */ }
+    } })] });
+}
+
+function sharedCard(list) {
+  if (!list.length) return null;
+  return h("div", { class: "card mt" }, h("div", { class: "card-head" }, h("h2", null, "Sharing audio"),
+      h("span", { class: "small muted" }, "On air with another station's audio; their own subchannel waits ready.")),
+    h("div", { class: "table-wrap" }, h("table", null,
+      h("thead", null, h("tr", null, ["Station", "SId", "Carries", "Own subchannel", isEditor() ? "" : null].filter((x) => x !== null).map((x) => h("th", null, x)))),
+      h("tbody", null, list.map((o) => h("tr", { class: "click", onclick: (e) => { if (!e.target.closest("button")) location.hash = `#/stations/${encodeURIComponent(o.id)}/service`; } },
+        h("td", null, h("b", null, o.label || o.id)), h("td", { class: "mono small" }, o.id), h("td", null, o.with_label || o.with || "?"),
+        h("td", { class: "small" }, `${o.bitrate ? o.bitrate + " kbps · " : ""}${o.cu} CU`),
+        isEditor() ? h("td", { class: "nowrap" }, btn("Own audio", { icon: "play", onclick: async () => {
+          try { await api("POST", `/api/stations/${encodeURIComponent(o.id)}/onair`); toast("Staged. Apply under Changes.", "ok"); pokeStatus(); route(); } catch (e) { /* toasted */ }
+        } })) : null))))));
 }
 
 function offAirCard(list) {
@@ -1249,11 +1277,16 @@ async function stationDetail(root, id, tab) {
   if (tab === "issues") put(body, issueList(s.issues));
 
   const actions = h("div", { class: "row" });
-  if (isEditor() && s.offair) {
+  if (isEditor() && s.sharing) {
+    actions.appendChild(btn("Own audio", { cls: "primary", icon: "play", onclick: async () => {
+      try { await api("POST", `/api/stations/${encodeURIComponent(id)}/onair`); toast("Staged. Apply under Changes to give it its own audio.", "ok"); pokeStatus(); route(); } catch (e) { /* toasted */ }
+    } }));
+  } else if (isEditor() && s.offair) {
     actions.appendChild(btn("Put on air", { cls: "primary", icon: "play", onclick: async () => {
       try { await api("POST", `/api/stations/${encodeURIComponent(id)}/onair`); toast("Staged. Apply under Changes to put it back on air.", "ok"); pokeStatus(); route(); } catch (e) { /* toasted */ }
     } }));
   } else if (isEditor() && s.kind !== "data") {
+    if (s.kind === "audio") actions.appendChild(btn("Share audio…", { cls: "ghost", icon: "link", onclick: () => shareDialog(s) }));
     actions.appendChild(btn("Take off air", { cls: "ghost", icon: "pause", onclick: () => {
       const m = modal({ title: `Take ${s.label || id} off air`, body: h("div", { class: "stack" },
         h("p", null, "The station stops being broadcast but its service, component, subchannel, announcements and linking are kept in the config, so it can be put back on air from the Stations page."),
@@ -1272,6 +1305,9 @@ async function stationDetail(root, id, tab) {
   put(root, h("div", { class: "page-head" }, h("div", null, h("h1", null, s.label || id),
     h("p", null, [codecBadge(s.codec), ` ${s.bitrate} kbps · ${s.protection} · ${s.cu} CU · `, s.feed === "local" ? `fed by ${s.audio_program}` : s.feed === "external" ? `external feed on port ${s.port}` : s.feed, s.ptag ? ` · ${s.ptag}` : ""])),
     h("span", { class: "spacer" }), actions),
+    s.sharing ? h("div", { class: "banner blue", style: "margin-bottom:14px" }, icon("link"), h("div", { class: "grow" },
+      h("b", null, `Carries ${s.sharing.with_label || s.sharing.with || "another station"}'s audio`), s.sharing.since ? ` since ${s.sharing.since}` : "",
+      ". Its service stays on air; its own subchannel and encoders wait ready. Edits here are kept for when it has its own audio (Own audio, or a Regional opt-out on the Schedule page).")) : null,
     s.offair ? h("div", { class: "banner amber", style: "margin-bottom:14px" }, icon("pause"), h("div", { class: "grow" }, h("b", null, "Off air"), s.offair_since ? ` since ${s.offair_since}` : "",
       ". Edits are kept with the station and go on air when you put it back.")) : null,
     tabBar, body);
@@ -1883,7 +1919,7 @@ function applyDialog(plan, apply) {
 
 const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const ACTION_KINDS = [["label", "Rename"], ["pty", "Set PTY"], ["source", "Switch source"], ["bitrate", "Change bitrate"],
-  ["onair", "Put on air"], ["offair", "Take off air"]];
+  ["onair", "Put on air"], ["offair", "Take off air"], ["own", "Own audio (regional opt-out)"], ["share", "Carry another station's audio"]];
 
 function whenText(e) {
   const span = e.end ? `${e.start}–${e.end}` : `at ${e.start}`;
@@ -1925,9 +1961,9 @@ async function pageSchedule(root) {
       iconBtn("edit", "Edit", () => scheduleEditor(d, e)), iconBtn("trash", "Delete", () => del(e))) : null));
   put(root,
     h("div", { class: "page-head" }, h("div", null, h("h1", null, "Schedule"),
-      h("p", null, `Timed changes: renames, PTY, source switches, stations on and off air, regional splits. Server time: ${d.now_text}${d.tz ? " " + d.tz : ""}.`)),
+      h("p", null, `Timed changes: renames, PTY, source switches, stations on and off air, regional opt-outs. Server time: ${d.now_text}${d.tz ? " " + d.tz : ""}.`)),
       h("span", { class: "spacer" }), ed ? h("div", { class: "row" },
-        btn("Regional split", { icon: "shuffle", onclick: () => scheduleEditor(d, null, "split") }),
+        btn("Regional opt-out", { icon: "shuffle", onclick: () => scheduleEditor(d, null, "split") }),
         btn("New event", { cls: "primary", icon: "plus", onclick: () => scheduleEditor(d, null) })) : null),
     h("div", { class: "banner blue" }, icon("info"), h("div", { class: "grow" },
       "Each event is applied on its own when its time comes; unapplied changes in the draft are left alone (and get the scheduled change too). ",
@@ -1943,11 +1979,13 @@ async function pageSchedule(root) {
 
 function scheduleEditor(d, ev, preset) {
   const st = d.stations;
-  const stOpts = (offair) => st.filter((s) => offair === undefined || s.offair === offair).map((s) => [s.id, `${s.label} · ${s.id}${s.offair ? " (off air)" : ""}`]);
+  const stOpts = (offair, shared) => st.filter((s) => (offair === undefined || s.offair === offair) && (shared === undefined || !!s.shared === shared))
+    .map((s) => [s.id, `${s.label} · ${s.id}${s.offair ? " (off air)" : s.shared ? " (sharing)" : ""}`]);
   const today = new Date().toISOString().slice(0, 10);
   const e = ev || (preset === "split"
-    ? { name: "Regional split", repeat: "weekly", days: [0, 1, 2, 3, 4], start: "07:00", end: "09:00", enabled: true,
-        actions: [{ type: "bitrate", station: (st.find((s) => !s.offair) || {}).id, bitrate: 64 }, { type: "onair", station: (st.find((s) => s.offair) || {}).id }] }
+    ? { name: "Regional opt-out", repeat: "weekly", days: [0, 1, 2, 3, 4], start: "18:00", end: "20:00", enabled: true,
+        actions: st.some((s) => s.shared) ? [{ type: "own", station: st.find((s) => s.shared).id }]
+          : [{ type: "bitrate", station: (st.find((s) => !s.offair) || {}).id, bitrate: 64 }, { type: "onair", station: (st.find((s) => s.offair) || {}).id }] }
     : { name: "", repeat: "once", date: today, days: [0, 1, 2, 3, 4], start: "", end: "", enabled: true, actions: [{ type: "label", station: (st[0] || {}).id }] });
   const name = inp(e.name, { maxlength: 80, placeholder: "Breakfast opt-out" });
   let repeat = e.repeat || "once";
@@ -1974,7 +2012,7 @@ function scheduleEditor(d, ev, preset) {
     const draw = () => {
       const t = type.value;
       const keep = station.value || a.station;
-      clear(station); stOpts(t === "onair" ? true : t === "offair" ? false : t === "source" || t === "bitrate" || t === "label" || t === "pty" ? false : undefined)
+      clear(station); (t === "own" ? stOpts(false, true) : t === "share" || t === "offair" ? stOpts(false, false) : stOpts(t === "onair" ? true : false))
         .forEach(([v, l]) => station.appendChild(h("option", { value: v, selected: v === keep }, l)));
       const s = st.find((x) => x.id === station.value) || {};
       clear(params);
@@ -1992,6 +2030,11 @@ function scheduleEditor(d, ev, preset) {
       } else if (t === "source") {
         vals.input = inp(a.input ?? "", { placeholder: s.input || "https://stream.example/opt-out.mp3" });
         put(params, field("Source", vals.input, { hint: s.local === false ? "This station has no local encoder." : "Same input type as now (URL, device…). The encoder restarts." }));
+      } else if (t === "own") {
+        put(params, h("p", { class: "small muted" }, `Now carries ${(st.find((x) => x.id === s.with) || {}).label || s.with || "another station"}'s audio. Its own subchannel and encoder go on air; at the end it shares again. Make sure there is room (lower the other station's bitrate in the same event if not).`));
+      } else if (t === "share") {
+        vals.with = sel(a.with || "", stOpts(false, false).filter(([v]) => v !== station.value));
+        put(params, field("Carries the audio of", vals.with, { hint: "Its service stays on air; its own subchannel waits off air." }));
       } else {
         put(params, h("p", { class: "small muted" }, t === "onair" ? "A station prepared and taken off air (Stations page). Make sure there is room in the multiplex." : "Kept in the config, ready to be put back."));
       }
@@ -2012,15 +2055,16 @@ function scheduleEditor(d, ev, preset) {
   drawRepeat();
   const body = h("div", { class: "stack" },
     preset === "split" ? h("div", { class: "banner blue" }, icon("info"), h("div", { class: "grow" },
-      "A regional split puts a second station on air for a while. Set the regional version up first as its own station (Add station, with its own SId and feed) and take it off air on the Stations page. ",
-      "At the start this lowers the main station's bitrate to make room and puts the regional one on air; at the end both go back.")) : null,
+      "A regional opt-out: the regional service (e.g. Radio 2 Ulster) carries the main station's audio most of the day and has its own for a while. ",
+      "Set it up once as its own station (Add station, with its own SId and feed), then on its page choose Share audio and pick the main station. ",
+      "This event gives it its own audio at the start and shares again at the end; lower the main station's bitrate in the same event if the multiplex needs the room.")) : null,
     h("div", { class: "grid-2" }, field("Name", name), h("div", { class: "field" }, h("label", null, "Repeat"), seg)),
     dateField, daysField,
     h("div", { class: "grid-2" }, field("Start", start), field("End (optional)", end, { hint: "With an end time, everything is put back as it was. Empty: the change stays." })),
     enabled.el,
     h("h3", null, "Actions"), actions,
     h("div", null, btn("Add action", { cls: "ghost sm", icon: "plus", onclick: () => addAction({ type: "label", station: (st[0] || {}).id }) })));
-  const m = modal({ title: ev ? `Edit "${ev.name}"` : preset === "split" ? "New regional split" : "New scheduled event", body, wide: true,
+  const m = modal({ title: ev ? `Edit "${ev.name}"` : preset === "split" ? "New regional opt-out" : "New scheduled event", body, wide: true,
     foot: [btn("Cancel", { onclick: () => m.close() }), btn(ev ? "Save" : "Create", { cls: "primary", onclick: async () => {
       const payload = { name: name.value, repeat, date: date.value, days: dayBoxes.map((b, i) => (b.box.checked ? i : null)).filter((x) => x !== null),
         start: start.value, end: end.value, enabled: enabled.box.checked, actions: [...actions.children].map((r) => r._get()) };

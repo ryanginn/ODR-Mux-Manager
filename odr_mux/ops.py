@@ -621,6 +621,8 @@ def offair_stations(p: Project) -> List[dict]:
     sec = p.sec(OFFAIR)
     out = []
     for blk in (sec.children if sec is not None and sec.children else []):
+        if blk.get(SHARED) is not None:
+            continue          # sharing another station's audio: its service is still on air
         svcs = blk.child('services')
         subs = blk.child('subchannels')
         svc = svcs.children[0] if svcs is not None and svcs.children else None
@@ -650,6 +652,100 @@ def _move(node: Node, to: Node, index: Optional[int] = None):
 
 POS = 'odr-mux-manager-position'     # where a node was before it went off air
 NEXT = 'odr-mux-manager-before'       # ... and the node that followed it
+SHARED = 'shared-component'           # off-air block of a station that shares another's audio
+
+
+def _park(moves, blk: Node):
+    """Move (section, node) pairs into an off-air block, noting where each one was."""
+    for where, node in moves:
+        if node is not None and node.parent is not None and node.parent.children:
+            sibs = node.parent.children
+            i = sibs.index(node)
+            node.set(POS, str(i))
+            if i + 1 < len(sibs):
+                node.set(NEXT, sibs[i + 1].key, quoted=True)
+    for where, node in moves:
+        if node is not None:
+            _move(node, blk.child(where) or blk.block(where))
+
+
+def _pin_subch_ids(p: Project):
+    # subchannels without an id are numbered by odr-dabmux from their position: write the current
+    # numbers down, so the other stations keep theirs when one leaves
+    eff = p.effective_subch_ids()
+    for sc in p.subchannels():
+        if sc.get('id') is None and eff.get(sc.key) is not None:
+            sc.set('id', str(eff[sc.key]))
+
+
+def _sharers(p: Project, sc_uid: str) -> List[str]:
+    """Services that share the audio of subchannel `sc_uid`."""
+    sec = p.sec(OFFAIR)
+    out = []
+    for blk in (sec.children if sec is not None and sec.children else []):
+        c = p.component(blk.get(SHARED)) if blk.get(SHARED) else None
+        if c is not None and c.get('subchannel') == sc_uid:
+            svc = p.service(c.get('service'))
+            out.append(svc.get('label') if svc is not None and svc.get('label') else blk.key)
+    return out
+
+
+def shared_stations(p: Project) -> List[dict]:
+    """Stations that carry another station's audio for now; their own subchannel waits off air."""
+    sec = p.sec(OFFAIR)
+    out = []
+    for blk in (sec.children if sec is not None and sec.children else []):
+        if blk.get(SHARED) is None:
+            continue
+        c = p.component(blk.get(SHARED))
+        svc = p.service(c.get('service')) if c is not None else None
+        host = p.station(c.get('subchannel')) if c is not None and c.get('subchannel') else None
+        subs = blk.child('subchannels')
+        sc = subs.children[0] if subs is not None and subs.children else None
+        out.append({'id': blk.key, 'label': svc.get('label') if svc is not None else blk.key,
+                    'with': host['id'] if host else None, 'with_label': host['label'] if host else None,
+                    'type': sc.get('type') if sc is not None else None,
+                    'bitrate': parse_int(sc.get('bitrate'), 0) if sc is not None else 0,
+                    'cu': p.subch_cu(sc) if sc is not None else 0, 'since': blk.get('since')})
+    return out
+
+
+def share_audio(p: Project, key: str, host_key: str, since: str = '') -> dict:
+    """Let station `key` carry `host_key`'s audio: its service stays on air, its component points at
+    the host's subchannel, and its own subchannel (encoders still running) waits off air until it
+    opts out again with put_on_air. The classic regional opt-out."""
+    st = _station_or_fail(p, key)
+    host = _station_or_fail(p, host_key)
+    if st['subchannel_uid'] == host['subchannel_uid']:
+        raise OpError('A station cannot share its own audio.')
+    if st['kind'] != 'audio' or host['kind'] != 'audio':
+        raise OpError('Only audio stations can share audio.')
+    comp = p.component(st['component_uid']) if st['component_uid'] else None
+    if comp is None or not st['service_uid']:
+        raise OpError('This station has no service of its own.')
+    sc_uid = st['subchannel_uid']
+    others = [c.key for c in p.components() if c.get('subchannel') == sc_uid and c is not comp]
+    if others or _sharers(p, sc_uid):
+        raise OpError('Other services use this station\'s audio; it cannot share another\'s.')
+    sec = p.sec(OFFAIR, create=True)
+    if sec.child(st['id']) is not None:
+        raise OpError('This station is already off air or sharing.')
+    _pin_subch_ids(p)
+    blk = sec.block(st['id'])
+    if since:
+        blk.set('since', since, quoted=True)
+    blk.set(SHARED, comp.key, quoted=True)
+    moves = [('subchannels', p.subchannel(sc_uid))]
+    ens = p.sec('ensemble')
+    an = ens.child('announcements') if ens is not None else None
+    for cl in (an.children if an is not None and an.children else []):
+        if cl.get('subchannel') == sc_uid:
+            moves.append(('announcements', cl))
+    _park(moves, blk)
+    if an is not None and not an.children:
+        ens.remove(an)
+    comp.set('subchannel', host['subchannel_uid'])
+    return {'id': st['id'], 'label': st['label'], 'with': host['id']}
 
 
 def take_off_air(p: Project, key: str, since: str = '', pin_ids: bool = True) -> dict:
@@ -660,16 +756,15 @@ def take_off_air(p: Project, key: str, since: str = '', pin_ids: bool = True) ->
     putting it back on is instant.
     """
     st = _station_or_fail(p, key)
+    sharing = _sharers(p, st['subchannel_uid'])
+    if sharing:
+        raise OpError(f'{", ".join(sharing)} share{"s" if len(sharing) == 1 else ""} this station\'s audio: '
+                      'give them their own audio first.')
     sec = p.sec(OFFAIR, create=True)
     if sec.child(st['id']) is not None:
         raise OpError('This station is already off air.')
-    # subchannels without an id are numbered by odr-dabmux from their position: write the current
-    # numbers down, so the other stations keep theirs when this one leaves
     if pin_ids:
-        eff = p.effective_subch_ids()
-        for sc in p.subchannels():
-            if sc.get('id') is None and eff.get(sc.key) is not None:
-                sc.set('id', str(eff[sc.key]))
+        _pin_subch_ids(p)
     blk = sec.block(st['id'])
     if since:
         blk.set('since', since, quoted=True)
@@ -690,17 +785,7 @@ def take_off_air(p: Project, key: str, since: str = '', pin_ids: bool = True) ->
     for ls in (lk.children if lk is not None and lk.children else []):
         if svc_uid and ls.get('keyservice') == svc_uid:
             moves.append(('linking', ls))
-    for where, node in moves:
-        if node is not None and node.parent is not None and node.parent.children:
-            sibs = node.parent.children
-            i = sibs.index(node)
-            node.set(POS, str(i))
-            if i + 1 < len(sibs):
-                node.set(NEXT, sibs[i + 1].key, quoted=True)
-    for where, node in moves:
-        if node is None:
-            continue
-        _move(node, blk.child(where) or blk.block(where))
+    _park(moves, blk)
     for name in ('linking',):
         s = p.sec(name)
         if s is not None and not s.children:
@@ -737,6 +822,8 @@ def edit_off_air(p: Project, key: str, fn):
     sc_uids = [sc.key for sc in (subs.children if subs is not None and subs.children else [])]
     if p.station(key) is not None:
         raise OpError(f'An on-air station also uses {key}; change that one first.')
+    comp = p.component(blk.get(SHARED)) if blk.get(SHARED) else None
+    host_sc = comp.get('subchannel') if comp is not None else None
     put_on_air(p, key, check=False)
     try:
         return fn(p)
@@ -746,7 +833,10 @@ def edit_off_air(p: Project, key: str, fn):
         if st is not None:
             if sum(1 for s in p.stations() if s['id'] == st['id']) > 1:
                 raise OpError(f'Another station already uses SId {st["id"]}.')
-            take_off_air(p, st['subchannel_uid'], since, pin_ids=False)
+            if host_sc and p.subchannel(host_sc) is not None:
+                share_audio(p, st['subchannel_uid'], host_sc, since)
+            else:
+                take_off_air(p, st['subchannel_uid'], since, pin_ids=False)
 
 
 def put_on_air(p: Project, key: str, check: bool = True) -> dict:
@@ -755,6 +845,7 @@ def put_on_air(p: Project, key: str, check: bool = True) -> dict:
     if blk is None:
         raise OpError('This station is not off air.')
     subs = blk.child('subchannels')
+    own = [sc.key for sc in (subs.children if subs is not None and subs.children else [])]
     for sc in (subs.children if subs is not None and subs.children and check else []):
         if p.subchannel(sc.key) is not None:
             raise OpError(f'Subchannel {sc.key} exists again; rename it before putting this station back.')
@@ -786,6 +877,11 @@ def put_on_air(p: Project, key: str, check: bool = True) -> dict:
             node.remove(POS)
             node.remove(NEXT)
             _move(node, target, pos)
+    if blk.get(SHARED):
+        # back to its own audio
+        comp = p.component(blk.get(SHARED))
+        if comp is not None and own:
+            comp.set('subchannel', own[0])
     sec.remove(blk)
     if not sec.children:
         p.mux.root.remove(sec)

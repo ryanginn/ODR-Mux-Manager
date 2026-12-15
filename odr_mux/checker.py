@@ -213,6 +213,11 @@ def check(project: Project, check_fs: bool = False, manager_port: int | None = N
 
     # programs: orphans, log names, merged lines
     known_ports = {project.subch_port(sc) for sc in project.subchannels()}
+    # stations off air or sharing another's audio keep their encoders running on purpose
+    off = project.sec('odr-mux-manager-offair')
+    for blk in (off.children if off is not None and off.children else []):
+        subs = blk.child('subchannels')
+        known_ports |= {project.subch_port(sc) for sc in (subs.children if subs is not None and subs.children else [])}
     pad_outs = set()
     socks = set()
     for p in project.programs():

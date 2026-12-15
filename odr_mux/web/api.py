@@ -394,13 +394,22 @@ def list_stations():
     reveal = current_user()['role'] == 'admin' and request.args.get('reveal') == '1'
     return jsonify(stations=[_station_public(s, current_user(), reveal) for s in p.stations()],
                    orphans=p.orphan_services(), cu_used=p.cu_used(), cu_total=TOTAL_CU,
-                   draft=ws().draft_info(), offair=ops.offair_stations(p))
+                   draft=ws().draft_info(), offair=ops.offair_stations(p), shared=ops.shared_stations(p))
 
 
 @bp.post('/api/stations/<sid>/offair')
 @require('editor')
 def station_offair(sid):
     _edit(lambda p: ops.take_off_air(p, sid, time.strftime('%Y-%m-%d %H:%M')), f'station {sid}: take off air')
+    return jsonify(ok=True)
+
+
+@bp.post('/api/stations/<sid>/share')
+@require('editor')
+def station_share(sid):
+    """Carry another station's audio (regional opt-out off); POST .../onair gives it its own again."""
+    host = str(json_body().get('with') or '')
+    _edit(lambda p: ops.share_audio(p, sid, host, time.strftime('%Y-%m-%d %H:%M')), f'station {sid}: share {host}\'s audio')
     return jsonify(ok=True)
 
 
@@ -415,6 +424,7 @@ def station_onair(sid):
 @require('viewer')
 def get_station(sid):
     _need_project()
+    shared = next((o for o in ops.shared_stations(ws().draft()) if o['id'] == sid), None)
     p, off = _draft_for(sid)
     s = p.station(sid)
     if not s:
@@ -431,8 +441,9 @@ def get_station(sid):
     tones = current_app.config.get('TONES')
     if pub.get('encoder') and pub['encoder'].get('tone') and tones:
         pub['encoder']['tone_state'] = tones.status(s['encoder']['input'])
-    pub['offair'] = off
-    if off:
+    pub['offair'] = off and not shared
+    pub['sharing'] = shared
+    if off and not shared:
         pub['offair_since'] = next((o['since'] for o in ops.offair_stations(ws().draft()) if o['id'] == sid), None)
     pub['services'] = [{'uid': x.key, 'label': x.get('label'), 'id': x.get('id')} for x in p.services()]
     return jsonify(pub)
@@ -743,6 +754,8 @@ def get_schedule():
                     for s in p.stations() if s['kind'] != 'data']
         stations += [{'id': o['id'], 'label': o['label'], 'bitrate': o['bitrate'], 'offair': True}
                      for o in ops.offair_stations(p)]
+        stations += [{'id': o['id'], 'label': o['label'], 'bitrate': o['bitrate'], 'offair': False, 'shared': True,
+                      'with': o['with']} for o in ops.shared_stations(p)]
         out['cu_used'], out['cu_total'] = p.cu_used(), TOTAL_CU
     out['stations'] = stations
     out['pty_names'] = PTY_NAMES

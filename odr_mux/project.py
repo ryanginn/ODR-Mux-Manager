@@ -261,13 +261,18 @@ class Project:
 
     def stations(self, include_data=True) -> List[dict]:
         comps_by_sub, audio_by_port, pad_by_out, dmb_by_port = self._index()
+        # components of stations that share another station's audio (see ops.share_audio): never
+        # the station's own, even when they come first
+        off = self.sec('odr-mux-manager-offair')
+        sharing = {b.get('shared-component') for b in (off.children if off is not None and off.children else [])
+                   if b.get('shared-component')}
         svc_order = {s.key: i for i, s in enumerate(self.services())}
         stations = []
         used_services = set()
         for sc in self.subchannels():
             stype = (sc.get('type') or '').lower()
             cands = comps_by_sub.get(sc.key, [])
-            prim = self._primary_component(cands)
+            prim = self._primary_component([c for c in cands if c.key not in sharing] or cands)
             svc = self.service(prim.get('service')) if prim else None
             if svc is not None:
                 used_services.add(svc.key)

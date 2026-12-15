@@ -1207,3 +1207,55 @@ def test_test_tone_input_and_writer(tmp_path):
     assert svc.status(path) is None
     os.close(fd)
     svc.stop()
+
+
+def test_regional_service_shares_audio_and_opts_out(tmp_path):
+    from datetime import datetime
+    from odr_mux import scheduler as sm
+    p, _ = _small(tmp_path)
+    text = p.mux.dumps()
+    cu = p.cu_used()
+    with pytest.raises(ops.OpError):
+        ops.share_audio(p, 'C002', 'C002')
+    with pytest.raises(ops.OpError):
+        ops.share_audio(p, 'C002', 'E2C00003')                       # not audio
+    ops.share_audio(p, 'C002', 'C001', 'now')
+    # B's service stays on air on A's subchannel; B's own subchannel waits off air and frees its CU
+    assert p.component('comp-b').get('subchannel') == 'sub-a' and p.subchannel('sub-b') is None
+    assert p.cu_used() == cu - 72
+    assert p.station('C001')['component_uid'] == 'comp-a'           # A keeps its own component as primary
+    assert p.station('C002') is None and not ops.offair_stations(p)
+    assert ops.shared_stations(p) == [{'id': 'C002', 'label': 'B', 'with': 'C001', 'with_label': 'A', 'type': 'dabplus',
+                                       'bitrate': 96, 'cu': 72, 'since': 'now'}]
+    with pytest.raises(ops.OpError, match='share'):
+        ops.take_off_air(p, 'C001')                                  # B still uses its audio
+    with pytest.raises(ops.OpError):
+        ops.share_audio(p, 'C001', 'E2C00003')
+    if _DABMUX:
+        from odr_mux.validate import check_with_dabmux
+        assert check_with_dabmux(p.mux.dumps(), _DABMUX)['ok']
+    # editing B while it shares keeps it sharing
+    ops.edit_off_air(p, 'C002', lambda q: q.service('srv-b').set('label', 'B Ulster', quoted=True))
+    assert ops.shared_stations(p)[0]['label'] == 'B Ulster' and p.component('comp-b').get('subchannel') == 'sub-a'
+    # own audio again: everything back where it was
+    ops.put_on_air(p, 'C002')
+    p.service('srv-b').set('label', 'B', quoted=True)
+    assert p.mux.dumps() == text
+    # the scheduler: an evening opt-out, then sharing again
+    ops.share_audio(p, 'C002', 'C001')
+    shared_text = p.mux.dumps()
+    acts = [sm._action({'type': 'own', 'station': 'C002'}, 1), sm._action({'type': 'label', 'station': 'C002', 'label': 'B Local'}, 2)]
+    with pytest.raises(sm.ScheduleError):
+        sm._action({'type': 'share', 'station': 'C002'}, 1)
+    rev = sm.snapshot(p, acts)
+    assert rev == [{'type': 'label', 'station': 'C002', 'label': 'B', 'shortlabel': None},
+                   {'type': 'share', 'station': 'C002', 'with': 'C001'}]
+    sm.run_actions(p, acts)
+    assert p.station('C002')['label'] == 'B Local' and p.component('comp-b').get('subchannel') == 'sub-b'
+    sm.run_actions(p, rev)
+    import re
+    nosince = lambda t: re.sub(r'\n\s*since "[^"]*"', '', t)
+    assert nosince(p.mux.dumps()) == nosince(shared_text)
+    # a rename while it shares works on its (on-air) service
+    sm.run_actions(p, [sm._action({'type': 'label', 'station': 'C002', 'label': 'B Eve'}, 1)])
+    assert ops.shared_stations(p)[0]['label'] == 'B Eve'
