@@ -1707,15 +1707,33 @@ async function pageData(root) {
 
 async function dataEditor(s) {
   const ro = !isEditor();
-  let attached = [];
+  let attached = [], shared = null, all = [];
   try {
-    if (s) attached = (await api("GET", `/api/data-services/${encodeURIComponent(s.id)}/attached`)).attached;
+    const r = await api("GET", s ? `/api/data-services/${encodeURIComponent(s.id)}/attached` : "/api/data-services/-/attached", undefined, { quiet: !s });
+    attached = r.attached || []; shared = r.shared;
   } catch (e) { /* toasted */ }
-  // odr-dabmux can't share one component between services, so copies under stations stay empty on
-  // receivers: data services are standalone only. Saving removes any copies made earlier.
-  const attachField = attached.length ? h("div", { class: "banner amber" }, icon("alert"), h("div", { class: "grow" },
-    `This service is also listed under ${attached.length} station${attached.length === 1 ? "" : "s"}. Receivers leave those copies empty, so Save removes them and keeps it as a standalone service.`)) : null;
-  const attachedValue = () => [];
+  try { all = (await api("GET", "/api/stations")).stations.filter((x) => x.kind === "audio" && x.service_uid); } catch (e) { /* none */ }
+  // Listing one packet stream under several stations needs odr-dabmux with the shared-components
+  // patch (one SCId for all of them). A stock odr-dabmux gives each copy its own SCId and receivers
+  // leave the copies empty, so then copies made earlier are removed on Save.
+  let attachField, attachedValue;
+  if (shared === false) {
+    attachField = h("div", { class: "banner amber" }, icon("alert"), h("div", { class: "grow" },
+      attached.length ? `This service is also listed under ${attached.length} station${attached.length === 1 ? "" : "s"}, but the running odr-dabmux can't share it, so receivers leave those copies empty. Save removes them. ` : "",
+      "To show it under stations, rebuild odr-dabmux with the manager's patches (Settings → odr-dabmux)."));
+    attachedValue = () => [];
+  } else {
+    const boxes = all.map((x) => [x.service_uid, toggle(x.label || x.service_uid, attached.includes(x.service_uid), { disabled: ro })]);
+    attachField = h("div", { class: "field" },
+      h("div", { class: "label-row" }, h("label", null, "Also show under these stations"), h("span", { class: "spacer" }),
+        ro ? null : h("span", { class: "row tight" },
+          btn("All", { cls: "sm ghost", onclick: () => boxes.forEach(([, t]) => { t.box.checked = true; }) }),
+          btn("None", { cls: "sm ghost", onclick: () => boxes.forEach(([, t]) => { t.box.checked = false; }) }))),
+      h("div", { class: "list-check" }, boxes.length ? boxes.map(([, t]) => t.el) : h("span", { class: "muted small" }, "No audio stations.")),
+      h("div", { class: "hint" }, "Radios tuned to a ticked station offer this service too (e.g. Journaline news while the station plays). It is sent once: no extra capacity."),
+      shared === null ? h("div", { class: "banner amber" }, icon("alert"), h("div", { class: "grow" }, "The running odr-dabmux can't be asked right now. This needs odr-dabmux built with the manager's patches; a stock one leaves the copies empty on radios.")) : null);
+    attachedValue = () => boxes.filter(([, t]) => t.box.checked).map(([uid]) => uid);
+  }
   const datOut = h("div");   // .dat check results; must exist before `body` below uses it
   const c = (s && s.component) || {};
   const sc = (s && s.subchannel) || {};
@@ -2191,6 +2209,7 @@ function dynPtyCard(id, ro) {
     const u = inp(c.url, { class: "mono", placeholder: "https://example.org/nowplaying.json", disabled: ro });
     const path = inp(c.path, { class: "mono", placeholder: "now.genre or items[0].type", disabled: ro });
     const every = inp(c.interval || 30, { type: "number", min: 5, max: 3600, disabled: ro });
+    const delay = inp(c.delay || 0, { type: "number", min: 0, max: 60, step: 0.5, disabled: ro });
     const nums = toggle("If no rule matches and the value is a number 0–31, use it as the PTY", !!c.numbers, { disabled: ro });
     const dflt = sel(String(c.default ?? "config"), [["config", "the PTY set on the Service tab"], ["keep", "leave the PTY as it is"], ...ptyOpts.map(([i, l]) => [String(i), l])], { disabled: ro });
     const rows = h("div", { class: "stack" });
@@ -2214,10 +2233,11 @@ function dynPtyCard(id, ro) {
       result.appendChild(h("div", { class: "banner " + (st.error ? "red" : "green") }, icon(st.error ? "alert" : "check"),
         h("div", { class: "grow" }, st.error ? `Last poll ${fmtDate(st.ts)}: ${st.error}` :
           `Last poll ${fmtDate(st.ts)}: value “${st.value ?? ""}” → ${st.pty == null ? "unchanged" : `PTY ${st.pty} ${PTY[st.pty] || ""}`} (${st.why})` +
+          (st.pending != null ? ` · goes on air after the delay` : "") +
           (st.announce ? ` · announcement “${st.announce.cluster}” ${st.announce.error ? "error: " + st.announce.error : st.announce.matched ? "on" : "off"}` : ""))));
     };
     showStatus(r.status);
-    const payload = () => ({ enabled: on.box.checked, url: u.value, path: path.value, interval: every.value, numbers: nums.box.checked,
+    const payload = () => ({ enabled: on.box.checked, url: u.value, path: path.value, interval: every.value, delay: delay.value, numbers: nums.box.checked,
       default: dflt.value, rules: [...rows.children].map((x) => x._get()), announce: annCl.value ? { cluster: annCl.value, match: annMatch.value } : null });
     const saveBtn = btn("Save dynamic PTY", { cls: "primary", onclick: async () => {
       try { const x = await api("PUT", url, payload()); toast(x.config.enabled ? "Saved. The PTY follows the API from now on, without a restart." : "Saved.", "ok"); showStatus(x.status); } catch (e) { /* toasted */ }
@@ -2234,6 +2254,7 @@ function dynPtyCard(id, ro) {
       h("p", { class: "small muted" }, "The manager reads a value from your JSON API (for example the genre of the show on air) and sets the PTY live through the odr-dabmux remote control. Nothing restarts and the mux file keeps the PTY from above."),
       on.el,
       h("div", { class: "grid-3" }, h("div", { style: "grid-column: span 2" }, field("API URL", u)), field("Check every (seconds)", every)),
+      field("Delay before a change goes on air (seconds)", delay, { hint: "When the audio reaching the mux runs behind your JSON (encoder and network buffers), delay the PTY and announcement switch by about that much. 0 = straight away." }),
       field("Where the value is in the JSON", path, { hint: "Dots for objects, [n] for lists. Empty = the whole response is the value." }),
       h("h4", null, "Rules"), h("p", { class: "small muted" }, "First match wins. Matching ignores upper/lower case; * and ? are wildcards; 10-14 matches numbers in that range."),
       rows, ro ? null : h("div", null, btn("Add rule", { cls: "ghost sm", icon: "plus", onclick: () => addRow() })),

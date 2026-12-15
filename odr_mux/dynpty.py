@@ -15,6 +15,9 @@ Each station can have a rule set, kept in ``<state_dir>/dynpty.json``:
 * ``announce`` optional ``{"cluster": "news", "match": "news"}``: start that announcement cluster
              (``set news active 1``) when the value starts matching and stop it when it stops matching.
              Only the change is acted on, so a cluster started by hand is left alone.
+* ``delay``  seconds (0..60) to wait before a change goes on air, for when the audio reaching the mux
+             runs behind the JSON. The announcement uses odr-dabmux's own ``start_in``/``stop_in``
+             timers; a PTY change is sent after the delay.
 
 The PTY is set through the odr-dabmux remote control (``set <service> pty N``, with ``ptysd dynamic``),
 so nothing restarts and the mux file is not changed. The manager re-checks the running value on every
@@ -45,6 +48,7 @@ PTY_NAMES = ['None', 'News', 'Current Affairs', 'Information', 'Sport', 'Educati
 
 MAX_BYTES = 256 * 1024
 MIN_INTERVAL = 5
+MAX_DELAY = 60
 _PATH_TOKEN = re.compile(r'[^.\[\]]+|\[(\d+)\]')
 
 
@@ -136,6 +140,13 @@ def validate(conf: dict) -> dict:
     out = {'enabled': bool(conf.get('enabled')), 'url': str(conf.get('url') or '').strip()[:2000],
            'path': str(conf.get('path') or '').strip()[:300], 'numbers': bool(conf.get('numbers')),
            'interval': max(MIN_INTERVAL, min(3600, parse_int(conf.get('interval'), 30) or 30)), 'rules': []}
+    try:
+        delay = float(conf.get('delay') or 0)
+    except (TypeError, ValueError):
+        raise DynPtyError('The delay must be a number of seconds.')
+    if not 0 <= delay <= MAX_DELAY:
+        raise DynPtyError(f'The delay must be 0..{MAX_DELAY} seconds.')
+    out['delay'] = round(delay, 1)
     if out['enabled'] and not re.match(r'^https?://\S+$', out['url'], re.I):
         raise DynPtyError('Enter an http:// or https:// URL.')
     for r in (conf.get('rules') or [])[:100]:
@@ -189,6 +200,7 @@ class DynPty:
         self._due: dict = {}
         self._busy: set = set()
         self._ann: dict = {}   # station -> (cluster, matched last poll)
+        self._pty_due: dict = {}   # station -> (pty, timer) for a delayed PTY change
         self._stop = threading.Event()
         self._thread = None
 
@@ -212,6 +224,9 @@ class DynPty:
             atomic_write(self.path, json.dumps(all_, indent=1), mode=0o640)
             self._due.pop(key, None)
             self._ann.pop(key, None)
+            due = self._pty_due.pop(key, None)
+            if due:
+                due[1].cancel()
             if conf is None or not conf.get('enabled'):
                 self.status.pop(key, None)
 
@@ -281,30 +296,67 @@ class DynPty:
         rc = RemoteControl.from_project(live, self.cfg)
         if rc is None:
             raise DynPtyError('the mux config has no remotecontrol section')
+        delay = float(conf.get('delay') or 0)
         if pty is not None:
             cur = rc.get(uid, 'pty').strip()
-            if cur != str(pty):
+            due = self._pty_due.get(key)
+            if cur == str(pty):
+                if due:                      # went back before the delayed change: drop it
+                    due[1].cancel()
+                    self._pty_due.pop(key, None)
+            elif delay > 0:
+                if not due or due[0] != pty:
+                    if due:
+                        due[1].cancel()
+                    t = threading.Timer(delay, self._set_pty_later, (key, uid, pty))
+                    t.daemon = True
+                    self._pty_due[key] = (pty, t)
+                    t.start()
+                out['pending'] = pty
+            else:
                 rc.set_many([(uid, 'ptysd', 'dynamic'), (uid, 'pty', pty)])
                 out['changed'] = True
-            out['on_air'] = pty
+            out['on_air'] = int(cur) if cur.isdigit() and 'pending' in out else pty
         if ann:
-            out['announce'] = self._announce(key, ann, r['value'], rc)
+            out['announce'] = self._announce(key, ann, r['value'], rc, delay)
         return out
 
-    def _announce(self, key: str, ann: dict, value, rc) -> dict:
-        """Start/stop the cluster on a change of match (edge-triggered)."""
+    def _set_pty_later(self, key: str, uid: str, pty: int):
+        due = self._pty_due.get(key)
+        if not due or due[0] != pty:
+            return
+        self._pty_due.pop(key, None)
+        try:
+            rc = RemoteControl.from_project(self.ws.live(), self.cfg)
+            if rc is not None:
+                rc.set_many([(uid, 'ptysd', 'dynamic'), (uid, 'pty', pty)])
+                st = self.status.get(key)
+                if st:
+                    st.pop('pending', None)
+                    st['on_air'] = pty
+        except Exception as e:
+            st = self.status.get(key)
+            if st is not None:
+                st['error'] = f'delayed PTY change: {e}'
+
+    def _announce(self, key: str, ann: dict, value, rc, delay: float = 0) -> dict:
+        """Start/stop the cluster on a change of match (edge-triggered), optionally delayed
+        with odr-dabmux's own start_in / stop_in timers (same delay both ways keeps the order)."""
         name = ann['cluster']
         now = announce_matches(value, ann['match'])
         prev = self._ann.get(key)
         was = prev[1] if prev and prev[0] == name else None
         res = {'cluster': name, 'matched': now}
         try:
+            ms = int(delay * 1000)
             if now and was is not True:
-                rc.set(name, 'active', 1)
+                rc.set(name, 'start_in', ms) if ms else rc.set(name, 'active', 1)
                 res['action'] = 'started'
             elif not now and was is True:
-                rc.set(name, 'active', 0)
+                rc.set(name, 'stop_in', ms) if ms else rc.set(name, 'active', 0)
                 res['action'] = 'stopped'
+            if ms and res.get('action'):
+                res['in'] = delay
         except Exception as e:
             res['error'] = str(e)
             return res          # try again next poll

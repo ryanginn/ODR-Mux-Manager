@@ -190,7 +190,8 @@ class RemoteControl:
             if 'pty' in params:
                 svc_params |= set(params)
         return {'reload_linking': 'reload_linking' in mux, 'reconfigure': 'reconfigure' in mux,
-                'layout': 'layout' in mux, 'service_active': 'active' in svc_params, 'modules': sorted(mods)}
+                'layout': 'layout' in mux, 'shared_components': 'shared_components' in mux,
+                'service_active': 'active' in svc_params, 'modules': sorted(mods)}
 
     def layout(self) -> dict:
         """{subchannel uid: (start, size)} on air, from a patched odr-dabmux ("get mux layout")."""

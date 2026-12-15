@@ -38,7 +38,18 @@ odr-dabmux ignores the setting.
 
     get mux layout            uid:start:size (in CU) of each subchannel on air
 
-It applies to ODR-DabMux 5.5.0, 5.5.1 and the `next` branch. The builder tries newer releases too
+## 0002-shared-packet-components.patch
+
+Lets one packet-mode stream (Journaline, SPI, …) be listed under several services without sending it
+more than once. Components of different services on the same packet subchannel with the same packet
+address, DSCTy and data-group mode get one SCId: FIG 0/2 lists it as a secondary component under each
+of those services, FIG 0/3 describes it once, and each service keeps its own FIG 0/13 user-application
+entry. A stock odr-dabmux gives every such component its own SCId, all pointing at the same packet
+address, and receivers leave the copies empty.
+
+    get mux shared_components     1 (read-only), so the manager can tell the running mux does this
+
+The patches apply to ODR-DabMux 5.5.0, 5.5.1 and the `next` branch. The builder tries newer releases too
 (with a 3-way merge when needed). When a patch doesn't fit, nothing is changed, and the manager
 keeps restarting odr-dabmux for structural changes as before.
 
