@@ -1259,3 +1259,33 @@ def test_regional_service_shares_audio_and_opts_out(tmp_path):
     # a rename while it shares works on its (on-air) service
     sm.run_actions(p, [sm._action({'type': 'label', 'station': 'C002', 'label': 'B Eve'}, 1)])
     assert ops.shared_stations(p)[0]['label'] == 'B Eve'
+
+
+def test_dynpty_triggers_announcement_on_change():
+    from odr_mux.dynpty import DynPty, DynPtyError, announce_matches, validate
+    import pytest as _p
+    conf = validate({'enabled': True, 'url': 'http://x/y', 'default': 'keep',
+                     'announce': {'cluster': 'news', 'match': 'News'}})
+    assert conf['announce'] == {'cluster': 'news', 'match': 'News'}
+    with _p.raises(DynPtyError):
+        validate({'announce': {'cluster': 'bad name', 'match': 'x'}})
+    with _p.raises(DynPtyError):
+        validate({'announce': {'cluster': 'news', 'match': ''}})
+    assert announce_matches('news', 'News') and not announce_matches('Music', 'News')
+
+    class RC:
+        def __init__(self):
+            self.sets = []
+
+        def set(self, m, p, v):
+            self.sets.append((m, p, v))
+    d = DynPty.__new__(DynPty)
+    d._ann = {}
+    rc = RC()
+    ann = conf['announce']
+    assert d._announce('s', ann, 'Music', rc).get('action') is None      # first poll, no match: leave alone
+    assert d._announce('s', ann, 'News', rc)['action'] == 'started'
+    assert d._announce('s', ann, 'News', rc).get('action') is None       # still news: nothing sent
+    assert d._announce('s', ann, 'Music', rc)['action'] == 'stopped'
+    assert d._announce('s', ann, 'Music', rc).get('action') is None
+    assert rc.sets == [('news', 'active', 1), ('news', 'active', 0)]

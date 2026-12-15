@@ -12,6 +12,9 @@ Each station can have a rule set, kept in ``<state_dir>/dynpty.json``:
 * ``numbers`` when no rule matches and the value is a number 0..31, use it as the PTY
 * ``default`` what to do when nothing matches: ``config`` (the PTY in the mux file), ``keep`` (leave
              it) or a PTY number
+* ``announce`` optional ``{"cluster": "news", "match": "news"}``: start that announcement cluster
+             (``set news active 1``) when the value starts matching and stop it when it stops matching.
+             Only the change is acted on, so a cluster started by hand is left alone.
 
 The PTY is set through the odr-dabmux remote control (``set <service> pty N``, with ``ptysd dynamic``),
 so nothing restarts and the mux file is not changed. The manager re-checks the running value on every
@@ -151,7 +154,21 @@ def validate(conf: dict) -> dict:
         if d is None or not 0 <= d <= 31:
             raise DynPtyError('The default PTY must be 0..31, "config" or "keep".')
         out['default'] = d
+    a = conf.get('announce') or {}
+    cluster, match = str(a.get('cluster') or '').strip(), str(a.get('match') or '').strip()[:200]
+    if cluster:
+        if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', cluster):
+            raise DynPtyError('The announcement cluster name may only use letters, digits, - and _.')
+        if not match:
+            raise DynPtyError('Enter the value that starts the announcement.')
+        out['announce'] = {'cluster': cluster, 'match': match}
     return out
+
+
+def announce_matches(value, match: str) -> bool:
+    if value is None or isinstance(value, (dict, list)):
+        return False
+    return fnmatch.fnmatchcase(str(value).strip().lower(), match.strip().lower())
 
 
 def evaluate(conf: dict, timeout: float = 5.0) -> dict:
@@ -171,6 +188,7 @@ class DynPty:
         self.status: dict = {}
         self._due: dict = {}
         self._busy: set = set()
+        self._ann: dict = {}   # station -> (cluster, matched last poll)
         self._stop = threading.Event()
         self._thread = None
 
@@ -193,6 +211,7 @@ class DynPty:
                 all_[key] = conf
             atomic_write(self.path, json.dumps(all_, indent=1), mode=0o640)
             self._due.pop(key, None)
+            self._ann.pop(key, None)
             if conf is None or not conf.get('enabled'):
                 self.status.pop(key, None)
 
@@ -256,14 +275,38 @@ class DynPty:
             pty = parse_int(live.service(uid).get('pty'), 0)
         out = {'ts': time.time(), 'value': r['value'], 'why': r['why'], 'pty': pty, 'error': None,
                'name': PTY_NAMES[pty] if isinstance(pty, int) and 0 <= pty < 32 else None}
-        if pty is None:
+        ann = conf.get('announce')
+        if pty is None and not ann:
             return out
         rc = RemoteControl.from_project(live, self.cfg)
         if rc is None:
             raise DynPtyError('the mux config has no remotecontrol section')
-        cur = rc.get(uid, 'pty').strip()
-        if cur != str(pty):
-            rc.set_many([(uid, 'ptysd', 'dynamic'), (uid, 'pty', pty)])
-            out['changed'] = True
-        out['on_air'] = pty
+        if pty is not None:
+            cur = rc.get(uid, 'pty').strip()
+            if cur != str(pty):
+                rc.set_many([(uid, 'ptysd', 'dynamic'), (uid, 'pty', pty)])
+                out['changed'] = True
+            out['on_air'] = pty
+        if ann:
+            out['announce'] = self._announce(key, ann, r['value'], rc)
         return out
+
+    def _announce(self, key: str, ann: dict, value, rc) -> dict:
+        """Start/stop the cluster on a change of match (edge-triggered)."""
+        name = ann['cluster']
+        now = announce_matches(value, ann['match'])
+        prev = self._ann.get(key)
+        was = prev[1] if prev and prev[0] == name else None
+        res = {'cluster': name, 'matched': now}
+        try:
+            if now and was is not True:
+                rc.set(name, 'active', 1)
+                res['action'] = 'started'
+            elif not now and was is True:
+                rc.set(name, 'active', 0)
+                res['action'] = 'stopped'
+        except Exception as e:
+            res['error'] = str(e)
+            return res          # try again next poll
+        self._ann[key] = (name, now)
+        return res

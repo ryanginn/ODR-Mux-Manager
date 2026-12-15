@@ -42,6 +42,12 @@ it imports what is there, without changing anything until you click **Apply**.
   - an **impact report** lists everything outside the manager that has to be repointed
   - folders are renamed in two steps; external feeds keep their port
 - **Linking & FI**, **other ensembles**, **announcement clusters**, and per-service announcement support.
+- **Live announcements**: start/stop a cluster (News, Traffic…) on air from the Announcements page,
+  optionally stopping by itself after N minutes, through the odr-dabmux remote control. A station's
+  Dynamic PTY settings can also start a cluster while a JSON value matches (e.g. `OnAir[0].Items[0].Type`
+  is `News`) and stop it when it no longer does. One cluster switches all of its types together, so
+  use a separate cluster per type you want to trigger on its own; services take part by ticking the
+  type and listing the cluster id on their Service tab.
 - **Data services**:
   - SPI, **Journaline**, TPEG, Broadcast Website, packet slideshow, or custom
   - each one points at a generator's `.dat` file and sets packet address, data groups and user-app signalling

@@ -24,6 +24,8 @@ def env(tmp_path):
                mux_path=str(root / 'conf.mux'), supervisor_paths=[str(root / 'supervisor' / 'odr-encoders.conf')],
                run_commands=False, check_fs=False, validate_with_dabmux=False)
     db.init(str(state / 'manager.db'))
+    from odr_mux import security
+    security.setup_limiter.hits.clear()   # every test runs setup from the same 'IP'
     (state / 'setup-token').write_text('tok123')
     ws = Workspace(cfg)
     app = create_app(cfg, ws, None)
@@ -134,6 +136,8 @@ def test_changing_service_ids_keeps_working(tmp_path):
                mux_path=str(root / 'conf.mux'), supervisor_paths=[str(root / 'supervisor' / 'ODR-encoders.conf')],
                run_commands=False, check_fs=False, validate_with_dabmux=False)
     db.init(str(state / 'manager.db'))
+    from odr_mux import security
+    security.setup_limiter.hits.clear()   # every test runs setup from the same 'IP'
     (state / 'setup-token').write_text('tok123')
     app = create_app(cfg, Workspace(cfg), None)
     app.test_client().post('/api/setup', json={'token': 'tok123', 'username': 'admin', 'password': 'a-long-password-1'}, headers=H)
@@ -317,3 +321,59 @@ def test_share_audio_endpoints(env):
     # own audio again
     r = a.post(f'/api/stations/{reg["id"]}/onair', headers=ah)
     assert r.status_code == 200 or 'Not enough room' in r.json['error']     # the fixture mux is over-full
+
+
+def test_announcement_start_stop_live(env):
+    import socket
+    import threading
+    app, cfg, root = env
+    c = app.test_client()
+    r = c.post('/api/setup', json={'token': 'tok123', 'username': 'admin', 'password': 'a-long-password-1'}, headers=H)
+    assert r.status_code == 200, r.json
+    a, ah = login(app, 'admin', 'a-long-password-1')
+    mux = root / 'conf.mux'
+    sub = next(l.split('{')[0].strip() for l in mux.read_text().split('subchannels {', 1)[1].splitlines() if '{' in l)
+    mux.write_text(mux.read_text().replace('ensemble {', 'ensemble {\n    announcements {\n        news {\n'
+                                           f'            cluster 1\n            flags {{\n                News true\n            }}\n'
+                                           f'            subchannel {sub}\n        }}\n    }}', 1))
+    state = {'active': '0'}
+    cmds = []
+    srv = socket.socket()
+    srv.bind(('127.0.0.1', 0))
+    srv.listen(4)
+
+    def run():
+        while True:
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                return
+            with c:
+                c.sendall(b'banner\n> ')
+                for line in c.makefile('rb'):
+                    line = line.decode().strip()
+                    if line == 'quit':
+                        break
+                    cmds.append(line)
+                    p = line.split()
+                    if p[0] == 'get':
+                        rep = state.get(p[2], '0') if p[1] == 'news' else 'Module not found'
+                    else:
+                        state[p[2]] = p[3]
+                        rep = 'ok'
+                    c.sendall(rep.encode() + b'> ')
+    threading.Thread(target=run, daemon=True).start()
+    try:
+        cfg['dabmux_rc'] = str(srv.getsockname()[1])
+        r = a.get('/api/announcements/live')
+        assert r.status_code == 200, r.json
+        assert r.json['clusters'][0]['name'] == 'news' and r.json['clusters'][0]['flags'] == ['News']
+        assert r.json['clusters'][0]['active'] is False
+        r = a.post('/api/announcements/news', json={'active': True, 'minutes': 5}, headers=ah)
+        assert r.status_code == 200 and r.json['clusters'][0]['active'] is True, r.json
+        assert 'set news active 1' in cmds and 'set news stop_in 300000' in cmds
+        assert a.post('/api/announcements/news', json={'active': False}, headers=ah).json['clusters'][0]['active'] is False
+        assert a.post('/api/announcements/nope', json={'active': True}, headers=ah).status_code == 404
+        assert a.post('/api/announcements/news', json={'active': True, 'minutes': 999}, headers=ah).status_code == 400
+    finally:
+        srv.close()
