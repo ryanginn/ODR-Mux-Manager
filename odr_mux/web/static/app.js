@@ -2494,8 +2494,16 @@ function dabmuxCard() {
   const body = h("div", { class: "stack" });
   const card = h("div", { class: "card card-pad stack mt" }, h("h3", null, "odr-dabmux"), body);
   let timer = null;
+  // the card redraws every 2 s while a build runs: keep the build log open and where it was scrolled
+  let logOpen = false, logTop = 0, logAtEnd = true;
   const load = async () => {
     let d;
+    const oldLog = body.querySelector("details.build-log");
+    if (oldLog) {
+      const pre = oldLog.querySelector(".log");
+      logOpen = oldLog.open;
+      if (pre) { logTop = pre.scrollTop; logAtEnd = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 8; }
+    }
     try { d = await api("GET", "/api/dabmux", undefined, { quiet: true }); } catch (e) { clear(body).appendChild(h("p", { class: "muted" }, "Not available.")); return; }
     const st = d.status || {}, inst = st.installed || {}, run = d.running || {};
     const busy = !!d.pending || st.state === "running";
@@ -2518,7 +2526,14 @@ function dabmuxCard() {
         st.message ? h("div", { class: "banner green" }, icon("check"), h("div", { class: "grow" }, st.message)) : null,
       inst.patched && run.reachable && !run.reconfigure ? h("div", { class: "banner amber" }, icon("info"), h("div", { class: "grow" }, "The patched odr-dabmux is installed but the multiplexer still runs the old one. It switches at its next restart, or restart it now (a few seconds off air)."),
         btn("Restart odr-dabmux", { cls: "danger ghost", onclick: async () => { if (await confirmDialog("Restart odr-dabmux now? Every station goes off air for a few seconds.", { danger: true, okText: "Restart" })) { try { const r = await api("POST", "/api/dabmux/restart", {}); toast(r.log.join(" "), "ok"); setTimeout(load, 3000); } catch (e) { /* toasted */ } } } })) : null,
-      d.log ? h("details", null, h("summary", null, "Build log"), h("div", { class: "code log" }, d.log)) : null,
+      d.log ? (() => {
+        const pre = h("div", { class: "code log" }, d.log);
+        const det = h("details", { class: "build-log" }, h("summary", null, "Build log"), pre);
+        det.open = logOpen;
+        det.addEventListener("toggle", () => { logOpen = det.open; if (det.open) pre.scrollTop = pre.scrollHeight; });
+        requestAnimationFrame(() => { pre.scrollTop = logAtEnd ? pre.scrollHeight : logTop; });
+        return det;
+      })() : null,
       h("div", { class: "row wrap" }, h("span", { class: "spacer" }),
         btn("Check", { icon: "refresh", disabled: busy, onclick: () => req("status") }),
         inst.stock ? btn("Roll back", { cls: "ghost danger", disabled: busy, onclick: () => req("rollback", "Go back to the original odr-dabmux? It is used from the next start of the multiplexer.") }) : null,
