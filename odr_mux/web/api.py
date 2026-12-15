@@ -1122,9 +1122,13 @@ def get_attached(sid):
     _need_project()
     from ..dataservices import attached_services
     try:
-        return jsonify(attached=attached_services(ws().draft(), sid))
+        attached = [] if sid == '-' else attached_services(ws().draft(), sid)    # '-': a new one
     except ops.OpError as e:
         raise ApiError(str(e), 404)
+    f = _rc_features()
+    # True: the running odr-dabmux shares one component between stations; False: it can't
+    # (copies would stay empty on receivers); None: the mux can't be asked right now
+    return jsonify(attached=attached, shared=bool(f.get('shared_components')) if f.get('reachable') else None)
 
 
 @bp.delete('/api/stations/<sid>')

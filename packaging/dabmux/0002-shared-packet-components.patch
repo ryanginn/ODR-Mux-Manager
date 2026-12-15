@@ -1,0 +1,108 @@
+From d8a02c6ff51781190271b10c84e4dcf77c389c34 Mon Sep 17 00:00:00 2001
+From: ODR Mux Manager <noreply@localhost>
+Date: Tue, 15 Dec 2026 21:58:34 +0000
+Subject: [PATCH] Shared packet-mode service components
+
+Components of several services that carry the same packet stream (same
+subchannel, packet address, DSCTy and data group mode) get one SCId, so
+FIG 0/2 lists it as a secondary component under each of those services
+and FIG 0/3 describes it once. A Journaline or SPI stream can then be
+offered under several stations without sending it more than once.
+Before, every component got its own SCId and receivers saw several
+components claiming the same packet address.
+
+'get mux shared_components' answers 1, so a manager can tell that the
+running multiplexer does this.
+---
+ src/DabMultiplexer.cpp | 30 ++++++++++++++++++++++++++++--
+ src/fig/FIG0_3.cpp     | 12 ++++++++++++
+ 2 files changed, 40 insertions(+), 2 deletions(-)
+
+diff --git a/src/DabMultiplexer.cpp b/src/DabMultiplexer.cpp
+index 2960ce2..9c969e9 100644
+--- a/src/DabMultiplexer.cpp
++++ b/src/DabMultiplexer.cpp
+@@ -267,6 +267,7 @@ DabMultiplexer::DabMultiplexer(DabMultiplexerConfig& config, ClockTAI& clock_tai
+     RC_ADD_PARAMETER(reload_linking, "Write 1 to this parameter to trigger a reload of the linkage sets, frequency info and other-services from the config [write-only]");
+     RC_ADD_PARAMETER(reconfigure, "Write 1 to load the whole config file again and switch to it without a restart. Read it for the result of the last one.");
+     RC_ADD_PARAMETER(layout, "Read-only: where each subchannel is in the CIF, as uid:start:size in CU.");
++    RC_ADD_PARAMETER(shared_components, "Read-only: 1 = packet components of several services on the same stream share one SCId.");
+     RC_ADD_PARAMETER(fic_repetition_correction, "In highly loaded ensembles, nominal repetition rates cannot be respected. Increase this correction factor to allow longer deadlines.");
+ }
+ 
+@@ -524,7 +525,29 @@ void DabMultiplexer::prepare_services_components()
+         }
+ 
+         if ((*subchannel)->type == subchannel_type_t::Packet) {
+-            component->packet.id = cur_packetid++;
++            /* Components of several services that carry the same packet
++             * stream (same subchannel, packet address, DSCTy and data group
++             * mode) are one shared service component: they get the same
++             * SCId, so FIG 0/2 lists that SCId under each service and
++             * FIG 0/3 describes it once. */
++            bool shared = false;
++            for (const auto& other : ensemble->components) {
++                if (other == component) {
++                    break;
++                }
++                if (other->subchId == component->subchId and
++                        other->packet.address == component->packet.address and
++                        other->type == component->type and
++                        other->packet.datagroup == component->packet.datagroup and
++                        other->serviceId != component->serviceId) {
++                    component->packet.id = other->packet.id;
++                    shared = true;
++                    break;
++                }
++            }
++            if (not shared) {
++                component->packet.id = cur_packetid++;
++            }
+         }
+ 
+         rcs.enrol(component.get());
+@@ -1066,7 +1089,7 @@ void DabMultiplexer::print_info()
+ void DabMultiplexer::set_parameter(const std::string& parameter,
+                const std::string& value)
+ {
+-    if (parameter == "frames" or parameter == "layout") {
++    if (parameter == "frames" or parameter == "layout" or parameter == "shared_components") {
+         stringstream ss;
+         ss << "Parameter '" << parameter <<
+             "' of " << get_rc_name() <<
+@@ -1141,6 +1164,9 @@ const std::string DabMultiplexer::get_parameter(const std::string& parameter) co
+         std::lock_guard<std::mutex> lock(m_reconfigure_mutex);
+         ss << m_layout;
+     }
++    else if (parameter == "shared_components") {
++        ss << 1;
++    }
+     else if (parameter == "fic_repetition_correction") {
+         if (m_fig_carousel_classic) {
+             ss << m_fig_carousel_classic->get_rate_correction();
+diff --git a/src/fig/FIG0_3.cpp b/src/fig/FIG0_3.cpp
+index 5698236..0284656 100644
+--- a/src/fig/FIG0_3.cpp
++++ b/src/fig/FIG0_3.cpp
+@@ -95,6 +95,18 @@ FillStatus FIG0_3::fill(uint8_t *buf, size_t max_size)
+         if ((*subchannel)->type != subchannel_type_t::Packet)
+             continue;
+ 
++        // A shared packet component (same SCId under several services) is described once
++        bool described = false;
++        for (auto c = ensemble->components.begin(); c != componentFIG0_3; ++c) {
++            if ((*c)->subchId == (*componentFIG0_3)->subchId and
++                    (*c)->packet.id == (*componentFIG0_3)->packet.id) {
++                described = true;
++                break;
++            }
++        }
++        if (described)
++            continue;
++
+         const int required_size = 5 + (m_rti->factumAnalyzer ? 2 : 0);
+ 
+         if (fig0 == NULL) {
+-- 
+2.43.0
+

@@ -1289,3 +1289,75 @@ def test_dynpty_triggers_announcement_on_change():
     assert d._announce('s', ann, 'Music', rc)['action'] == 'stopped'
     assert d._announce('s', ann, 'Music', rc).get('action') is None
     assert rc.sets == [('news', 'active', 1), ('news', 'active', 0)]
+
+
+def test_dynpty_delay_uses_dabmux_timers_and_delays_pty(monkeypatch):
+    import time as _t
+    from odr_mux import dynpty
+    from odr_mux.dynpty import DynPty, DynPtyError, validate
+    import pytest as _p
+    assert validate({'delay': '2.5'})['delay'] == 2.5
+    with _p.raises(DynPtyError):
+        validate({'delay': 61})
+
+    class RC:
+        pty = '10'
+
+        def __init__(self):
+            self.sets = []
+
+        def set(self, m, p, v):
+            self.sets.append((m, p, v))
+
+        def set_many(self, cmds):
+            self.sets.extend(cmds)
+            for m, p, v in cmds:
+                if p == 'pty':
+                    RC.pty = str(v)
+
+        def get(self, m, p):
+            return RC.pty
+    rc = RC()
+    d = DynPty.__new__(DynPty)
+    d._ann, d._pty_due, d.status, d.cfg = {}, {}, {}, {}
+    ann = {'cluster': 'news', 'match': 'news'}
+    assert d._announce('s', ann, 'News', rc, 3)['action'] == 'started'
+    assert d._announce('s', ann, 'Music', rc, 3)['action'] == 'stopped'
+    assert rc.sets == [('news', 'start_in', 3000), ('news', 'stop_in', 3000)]
+
+    class St:
+        def station(self, k):
+            return {'service_uid': 'srv-a'}
+
+        def service(self, uid):
+            return {'pty': '10'}
+
+    class WS:
+        def live(self):
+            return St()
+    d.ws = WS()
+    monkeypatch.setattr(dynpty.RemoteControl, 'from_project', classmethod(lambda cls, p, c=None: rc))
+    monkeypatch.setattr(dynpty, 'evaluate', lambda conf: {'value': 'News', 'pty': 1, 'why': 'rule'})
+    rc.sets.clear()
+    out = d.poll('s', validate({'url': 'http://x/', 'delay': 0.3}))
+    assert out.get('pending') == 1 and rc.sets == []          # not yet
+    d.poll('s', validate({'url': 'http://x/', 'delay': 0.3}))  # same value again: no second timer
+    _t.sleep(0.6)
+    assert rc.sets == [('srv-a', 'ptysd', 'dynamic'), ('srv-a', 'pty', 1)]
+    # flips back within the delay: nothing goes on air
+    rc.sets.clear()
+    monkeypatch.setattr(dynpty, 'evaluate', lambda conf: {'value': 'Music', 'pty': 10, 'why': 'rule'})
+    d.poll('s', validate({'url': 'http://x/', 'delay': 0.3}))
+    monkeypatch.setattr(dynpty, 'evaluate', lambda conf: {'value': 'News', 'pty': 1, 'why': 'rule'})
+    d.poll('s', validate({'url': 'http://x/', 'delay': 0.3}))
+    _t.sleep(0.6)
+    assert rc.sets == []
+
+
+def test_features_report_shared_components():
+    from odr_mux.livectl import RemoteControl
+    rc = RemoteControl(telnet_port=1)
+    rc.modules = lambda: {'mux': ['reconfigure', 'layout', 'shared_components']}
+    assert rc.features()['shared_components'] is True
+    rc.modules = lambda: {'mux': ['reconfigure']}
+    assert rc.features()['shared_components'] is False
