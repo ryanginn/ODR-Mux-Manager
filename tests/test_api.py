@@ -292,3 +292,28 @@ def test_dls_text_and_slides_from_the_page(env, tmp_path):
     assert t.put(f'/api/stations/{sid}/pad-content/dls', json={'text': 'Ours'}, headers=th).status_code == 200
     other = next(s['id'] for s in a.get('/api/stations').json['stations'] if s['id'] != sid)
     assert t.put(f'/api/stations/{other}/pad-content/dls', json={'text': 'no'}, headers=th).status_code == 403
+
+
+def test_share_audio_endpoints(env):
+    app, cfg, root = env
+    c = app.test_client()
+    c.post('/api/setup', json={'token': 'tok123', 'username': 'admin', 'password': 'a-long-password-1'}, headers=H)
+    a, ah = login(app, 'admin', 'a-long-password-1')
+    sts = [s for s in a.get('/api/stations').json['stations'] if s['kind'] == 'audio']
+    host, reg = sts[0], sts[1]
+    assert a.post(f'/api/stations/{reg["id"]}/share', json={'with': reg['id']}, headers=ah).status_code == 400
+    r = a.post(f'/api/stations/{reg["id"]}/share', json={'with': host['id']}, headers=ah)
+    assert r.status_code == 200, r.json
+    d = a.get('/api/stations').json
+    assert reg['id'] not in [s['id'] for s in d['stations']] and not d['offair']
+    assert [(o['id'], o['with']) for o in d['shared']] == [(reg['id'], host['id'])]
+    s = a.get(f'/api/stations/{reg["id"]}').json
+    assert s['sharing']['with'] == host['id'] and s['offair'] is False
+    # edits while it shares keep it sharing
+    r = a.put(f'/api/stations/{reg["id"]}', json={'service': {'pty': '4'}}, headers=ah)
+    assert r.status_code == 200 and r.json['sharing'] and r.json['service']['pty'] == '4'
+    # the host can't go off air under it
+    assert a.post(f'/api/stations/{host["id"]}/offair', headers=ah).status_code == 400
+    # own audio again
+    r = a.post(f'/api/stations/{reg["id"]}/onair', headers=ah)
+    assert r.status_code == 200 or 'Not enough room' in r.json['error']     # the fixture mux is over-full

@@ -25,6 +25,13 @@ it imports what is there, without changing anything until you click **Apply**.
     left/right/both, at any frequency and level. The manager plays it into a FIFO that odr-audioenc
     reads as a raw file input (`tone_dir` in the config, default `/var/tmp/odr-mux-manager-tones`),
     so it works with any odr-audioenc build; with the manager stopped the encoder sends silence
+- **Regional services that share audio** (e.g. Radio 2 and Radio 2 Ulster):
+  - set the regional one up as its own station, then **Share audio** with the main station: its
+    service stays on air with its own name and SId but points at the main station's subchannel;
+    its own subchannel and encoders wait ready and its CU are freed
+  - **Own audio** gives it its own subchannel back; a **Regional opt-out** on the Schedule page
+    does that for a window every day (e.g. 18:00-20:00) and shares again at the end
+  - with the patched odr-dabmux both directions go on air live, without a restart
 - **Local ↔ external feed**:
   - stations fed by EDI/ZMQ from another machine get no encoders
   - switching a station to external parks its encoders; switching back restores them exactly
