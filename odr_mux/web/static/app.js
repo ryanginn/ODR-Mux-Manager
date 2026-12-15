@@ -1638,11 +1638,41 @@ async function pageAnnouncements(root) {
     } });
   const using = st.stations.filter((s) => s.service && s.service.announcements);
   put(root, h("div", { class: "page-head" }, h("div", null, h("h1", null, "Announcements"), h("p", null, "Traffic, news, alarm… switching (FIG 0/19)."))),
+    annLiveCard(ro), h("div", { class: "section-gap" }), h("h2", null, "Clusters"),
     ed, ro ? null : h("div", { class: "row" }, h("span", { class: "spacer" }), btn("Save clusters", { cls: "primary", onclick: () => saveSection("ensemble.announcements", cl) })),
     h("div", { class: "section-gap" }), h("h2", null, "Services taking part"),
     using.length ? h("div", { class: "card" }, h("table", null, h("tbody", null, using.map((s) => h("tr", { class: "click", onclick: () => { location.hash = `#/stations/${s.id}/service`; } },
       h("td", null, s.label), h("td", { class: "small" }, ANN.filter((a) => tf(s.service.announcements[a])).join(", ") || "—"), h("td", { class: "mono small" }, s.service.announcements.clusters || "")))))) :
       h("p", { class: "muted" }, "No service has announcement support switched on yet."));
+}
+
+/* start/stop clusters of the running mux through the odr-dabmux remote control */
+function annLiveCard(ro) {
+  const el = h("div", { class: "card card-pad stack" }, h("h3", null, "On air now"), h("p", { class: "muted small" }, "Loading…"));
+  const draw = (r) => {
+    const rows = r.clusters.map((c) => {
+      const mins = inp("", { type: "number", min: 1, max: 240, placeholder: "min", style: "width:5.5em", disabled: ro });
+      const sw = async (active) => {
+        try { draw(await api("POST", `/api/announcements/${encodeURIComponent(c.name)}`, { active, minutes: active && mins.value ? mins.value : null }));
+          toast(active ? `“${c.name}” started${mins.value ? ` for ${mins.value} min` : ""}.` : `“${c.name}” stopped.`, "ok"); } catch (e) { /* toasted */ }
+      };
+      return h("tr", null,
+        h("td", null, h("b", null, c.name), h("div", { class: "small muted" }, `cluster ${c.cluster ?? "?"} · ${c.flags.join(", ") || "no types"} · audio from ${c.subchannel || "?"}`)),
+        h("td", null, c.error ? h("span", { class: "chip red" }, c.error) : c.active ? h("span", { class: "chip green" }, icon("radio"), "ON AIR") : h("span", { class: "chip" }, "off")),
+        ro ? null : h("td", { class: "right" }, h("div", { class: "row", style: "justify-content:flex-end" },
+          c.active ? btn("Stop", { cls: "danger sm", onclick: () => sw(false) }) : [mins, btn("Start", { cls: "primary sm", icon: "play", onclick: () => sw(true) })])));
+    });
+    put(clear(el), h("h3", null, "On air now"),
+      h("p", { class: "small muted" }, "Start an announcement and receivers tuned to a service that takes part switch to the cluster's audio until you stop it. Nothing restarts. Give minutes to stop it by itself."),
+      rows.length ? h("table", null, h("tbody", null, rows)) : h("p", { class: "muted" }, "The running mux has no announcement clusters. Add one below and Apply."),
+      h("div", { class: "row" }, h("span", { class: "spacer" }), btn("Refresh", { cls: "ghost sm", icon: "refresh", onclick: load })));
+  };
+  const load = async () => {
+    try { draw(await api("GET", "/api/announcements/live", undefined, { quiet: true })); }
+    catch (e) { put(clear(el), h("h3", null, "On air now"), h("p", { class: "muted" }, e.message || "Not available.")); }
+  };
+  load();
+  return el;
 }
 
 /* ============================== data services ============================== */
@@ -2172,17 +2202,23 @@ function dynPtyCard(id, ro) {
       rows.appendChild(row);
     };
     (c.rules || []).forEach((x) => addRow(x.match, x.pty));
+    let clusters = [];
+    try { clusters = Object.keys(await api("GET", "/api/section/ensemble.announcements", undefined, { quiet: true }) || {}); } catch (e) { /* none */ }
+    const an = c.announce || {};
+    const annCl = sel(an.cluster || "", [["", "— none —"], ...clusters.map((k) => [k, k]), ...(an.cluster && !clusters.includes(an.cluster) ? [[an.cluster, an.cluster + " (not in the mux)"]] : [])], { disabled: ro });
+    const annMatch = inp(an.match || "", { placeholder: "news", disabled: ro });
     const result = h("div");
     const showStatus = (st) => {
       clear(result);
       if (!st) return;
       result.appendChild(h("div", { class: "banner " + (st.error ? "red" : "green") }, icon(st.error ? "alert" : "check"),
         h("div", { class: "grow" }, st.error ? `Last poll ${fmtDate(st.ts)}: ${st.error}` :
-          `Last poll ${fmtDate(st.ts)}: value “${st.value ?? ""}” → ${st.pty == null ? "unchanged" : `PTY ${st.pty} ${PTY[st.pty] || ""}`} (${st.why})`)));
+          `Last poll ${fmtDate(st.ts)}: value “${st.value ?? ""}” → ${st.pty == null ? "unchanged" : `PTY ${st.pty} ${PTY[st.pty] || ""}`} (${st.why})` +
+          (st.announce ? ` · announcement “${st.announce.cluster}” ${st.announce.error ? "error: " + st.announce.error : st.announce.matched ? "on" : "off"}` : ""))));
     };
     showStatus(r.status);
     const payload = () => ({ enabled: on.box.checked, url: u.value, path: path.value, interval: every.value, numbers: nums.box.checked,
-      default: dflt.value, rules: [...rows.children].map((x) => x._get()) });
+      default: dflt.value, rules: [...rows.children].map((x) => x._get()), announce: annCl.value ? { cluster: annCl.value, match: annMatch.value } : null });
     const saveBtn = btn("Save dynamic PTY", { cls: "primary", onclick: async () => {
       try { const x = await api("PUT", url, payload()); toast(x.config.enabled ? "Saved. The PTY follows the API from now on, without a restart." : "Saved.", "ok"); showStatus(x.status); } catch (e) { /* toasted */ }
     } });
@@ -2190,7 +2226,7 @@ function dynPtyCard(id, ro) {
       try {
         const x = await api("POST", url + "/test", payload());
         clear(result).appendChild(x.ok
-          ? h("div", { class: "banner green" }, icon("check"), h("div", { class: "grow" }, `The API says “${x.value ?? ""}” → `, h("b", null, x.pty == null ? "no change" : `PTY ${x.pty} ${x.name || ""}`), ` (${x.why}). Nothing was changed on air.`))
+          ? h("div", { class: "banner green" }, icon("check"), h("div", { class: "grow" }, `The API says “${x.value ?? ""}” → `, h("b", null, x.pty == null ? "no change" : `PTY ${x.pty} ${x.name || ""}`), ` (${x.why})`, x.announce ? `; announcement “${x.announce.cluster}” would be ${x.announce.matched ? "on" : "off"}` : "", ". Nothing was changed on air."))
           : h("div", { class: "banner red" }, icon("alert"), h("div", { class: "grow" }, x.error)));
       } catch (e) { /* toasted */ }
     } });
@@ -2202,6 +2238,9 @@ function dynPtyCard(id, ro) {
       h("h4", null, "Rules"), h("p", { class: "small muted" }, "First match wins. Matching ignores upper/lower case; * and ? are wildcards; 10-14 matches numbers in that range."),
       rows, ro ? null : h("div", null, btn("Add rule", { cls: "ghost sm", icon: "plus", onclick: () => addRow() })),
       nums.el, field("When nothing matches", dflt),
+      h("h4", null, "Trigger an announcement"),
+      h("p", { class: "small muted" }, "Switch an announcement cluster on while the value matches (for example News), and off again when it stops matching. Set the clusters up on the Announcements page. Leave the rules empty with “leave the PTY as it is” to use only this."),
+      h("div", { class: "grid-2" }, field("Cluster", annCl), field("Start it when the value is", annMatch, { hint: "Ignores case; * and ? are wildcards." })),
       result,
       ro ? null : h("div", { class: "row" }, h("span", { class: "spacer" }), testBtn, saveBtn));
   })();

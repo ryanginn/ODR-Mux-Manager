@@ -670,6 +670,68 @@ def dyn():
     return current_app.config.get('DYNPTY')
 
 
+# ---------------------------------------------------------------- announcements, live
+def _clusters(p) -> list:
+    ens = p.sec('ensemble')
+    an = ens.child('announcements') if ens is not None else None
+    return list(an.children) if an is not None and an.children else []
+
+
+def _live_rc():
+    from ..livectl import RemoteControl
+    live = ws().live()
+    rc = RemoteControl.from_project(live, cfg())
+    if rc is None:
+        raise ApiError('The running mux has no remote control: add a remotecontrol section to switch announcements.')
+    return live, rc
+
+
+@bp.get('/api/announcements/live')
+@require('viewer')
+def announcements_live():
+    """Which clusters of the running mux are switched on now."""
+    from ..livectl import RCError
+    _need_project()
+    live, rc = _live_rc()
+    out = []
+    for c in _clusters(live):
+        row = {'name': c.key, 'cluster': c.get('cluster'), 'subchannel': c.get('subchannel'),
+               'flags': [k.key for k in (c.child('flags').children if c.child('flags') is not None and c.child('flags').children else [])
+                         if str(k.value).lower() in ('true', '1', 'yes')]}
+        try:
+            row['active'] = rc.get(c.key, 'active').strip() in ('1', 'true')
+            row['stop_in'] = rc.get(c.key, 'stop_in').strip()
+        except RCError as e:
+            row['error'] = str(e)
+        out.append(row)
+    return jsonify(clusters=out)
+
+
+@bp.post('/api/announcements/<name>')
+@require('editor')
+def announcement_switch(name):
+    """Start or stop an announcement cluster now (optionally stopping by itself after `minutes`)."""
+    from ..livectl import RCError
+    _need_project()
+    live, rc = _live_rc()
+    if name not in [c.key for c in _clusters(live)]:
+        raise ApiError('This cluster is not in the running mux (Apply it first).', 404)
+    data = json_body()
+    on = bool(data.get('active'))
+    minutes = parse_int(data.get('minutes'))
+    if minutes is not None and not 1 <= minutes <= 240:
+        raise ApiError('Minutes must be 1..240.')
+    try:
+        cmds = [(name, 'active', 1 if on else 0)]
+        if on and minutes:
+            cmds.append((name, 'stop_in', minutes * 60000))
+        rc.set_many(cmds)
+    except RCError as e:
+        raise ApiError(str(e))
+    audit('announcement', name, {'active': on, 'minutes': minutes})
+    return announcements_live()
+
+
 @bp.get('/api/stations/<sid>/dynpty')
 @require('viewer')
 def get_dynpty(sid):
@@ -712,8 +774,11 @@ def test_dynpty(sid):
         st = ws().live().station(sid)
         svc = st and st.get('service') or {}
         pty = parse_int(svc.get('pty'), 0)
+    from ..dynpty import announce_matches
+    ann = conf.get('announce')
     return jsonify(ok=True, value=r['value'], why=r['why'], pty=pty,
-                   name=PTY_NAMES[pty] if isinstance(pty, int) else None)
+                   name=PTY_NAMES[pty] if isinstance(pty, int) else None,
+                   announce={'cluster': ann['cluster'], 'matched': announce_matches(r['value'], ann['match'])} if ann else None)
 
 
 # ===================================================================== scheduler
