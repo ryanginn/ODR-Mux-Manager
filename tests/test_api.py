@@ -496,3 +496,21 @@ def test_setup_backup_restores_on_a_new_server(env, tmp_path):
     login(app2, 'admin', 'a-long-password-1')          # the old server's admin came across
     # from now on a restore here goes into the draft
     assert b.post('/api/setup-backup/inspect', data=data, headers={**bh, 'Content-Type': 'application/zip'}).json['configured']
+
+
+def test_old_restart_result_is_hidden_after_a_newer_build(env, tmp_path, monkeypatch):
+    import odr_mux.web.api as api_mod
+    from odr_mux.dabmuxwatch import AutoRestart
+    app, cfg, root = env
+    a, ah = _admin(env)
+    status = tmp_path / 'dabmux.json'
+    monkeypatch.setattr(api_mod, 'DABMUX_STATUS', str(status))
+    ar = AutoRestart(app.config['WS'], cfg, str(status))
+    app.config['DABMUX_RESTART'] = ar
+    ar._save_result(False, 'The build failed, so odr-dabmux was not restarted')
+    t = ar.result()['at']
+    status.write_text(json.dumps({'state': 'error', 'updated_at': t - 1}))
+    assert a.get('/api/dabmux').json['restart_result']['ok'] is False
+    # the updater rebuilt it later on its own (no restart): the failure is no longer news
+    status.write_text(json.dumps({'state': 'idle', 'updated_at': t + 60}))
+    assert a.get('/api/dabmux').json['restart_result'] is None
