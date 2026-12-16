@@ -537,6 +537,15 @@ def test_attach_journaline_to_stations():
     # placed after every primary component
     keys = [x.key for x in p.components()]
     assert keys.index(c.key) > keys.index('comp-02')
+    # a copy that drifted from the data service (made before a change) is brought back in step,
+    # so odr-dabmux can share one SCId between them
+    c.set('address', '0x7')
+    c.set('datagroup', 'false')
+    dataservices.ops.set_user_apps(c, [])
+    p.component(p.station(key)['component_uid']).set('type', '5')
+    dataservices.set_attached(p, key, ['srv-01', 'srv-02', 'srv-04'])
+    assert (c.get('type'), c.get('address'), c.get('datagroup')) == ('5', '0x1', 'true')
+    assert c.find('user-applications').get('userapp') == 'journaline'
     # detach one; removing an attached station drops its component too
     dataservices.set_attached(p, key, ['srv-01', 'srv-04'])
     assert sorted(dataservices.attached_services(p, key)) == ['srv-01', 'srv-04']

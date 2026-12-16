@@ -196,8 +196,20 @@ def set_attached(p: Project, key, service_uids: list):
             comps.remove(c)
     svc_node = p.service(st['service_uid']) if st['service_uid'] else None
     base = prim.key[5:] if prim.key.startswith('comp-') else prim.key
+    ua = prim.child('user-applications')
+    apps = [x.value for x in ua.children if x.key == 'userapp'] if ua is not None and ua.children else []
     for svc in want:
         if svc in existing:
+            # keep copies made earlier in step with the data service: odr-dabmux only shares one
+            # component between stations when subchannel, address, DSCTy and data-group mode match
+            c = existing[svc]
+            for k in ('type', 'figtype', 'address', 'datagroup'):
+                if c.get(k) != prim.get(k):
+                    c.set(k, prim.get(k))
+            old = c.child('user-applications')
+            have = [x.value for x in (old.children or []) if x.key == 'userapp'] if old is not None else []
+            if have != apps:
+                ops.set_user_apps(c, apps)
             continue
         suffix = svc[4:] if svc.startswith('srv-') else svc
         uid = _free(f'comp-{base}-{suffix}', [c.key for c in p.components()])
