@@ -61,6 +61,9 @@ const ICONS = {
   power: [["path", "M18.36 6.64a9 9 0 1 1-12.73 0M12 2v10"]],
   eye: [["path", "M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"], ["circle", 12, 12, 3]],
   history: [["path", "M3 3v5h5M3.05 13A9 9 0 1 0 6 5.3L3 8M12 7v5l4 2"]],
+  download: [["path", "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"]],
+  phone: [["path", "M7 2h10a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2zM11 18h2"]],
+  map: [["path", "M1 6v16l7-4 8 4 7-4V2l-7 4-8-4-7 4zM8 2v16M16 6v16"]],
   wifiOff: [["path", "M1 1l22 22M16.72 11.06A10.94 10.94 0 0 1 19 12.55M5 12.55a10.94 10.94 0 0 1 5.17-2.39M10.71 5.05A16 16 0 0 1 22.58 9M1.42 9a15.91 15.91 0 0 1 4.7-2.88M8.53 16.11a6 6 0 0 1 6.95 0M12 20h.01"]],
 };
 
@@ -521,6 +524,7 @@ async function logout() {
 const NAV = [
   ["MONITOR", [
     ["monitor", "On air", "activity", () => true],
+    ["dash", "Dashboard", "phone", () => true],
     ["stations", "Stations", "grid", isViewer],
     ["ensemble", "Ensemble", "layers", isViewer],
   ]],
@@ -528,6 +532,7 @@ const NAV = [
     ["linking", "Linking & FI", "link", isViewer],
     ["announcements", "Announcements", "alert", isViewer],
     ["schedule", "Schedule", "clock", isViewer],
+    ["cumap", "CU map", "map", isViewer],
     ["data", "Data services", "database", isViewer],
     ["dmb", "DMB", "tv", isViewer],
     ["outputs", "Mux settings", "server", isViewer],
@@ -539,6 +544,7 @@ const NAV = [
     ["import", "Import / mux folder", "import", isAdmin],
     ["users", "Users", "users", isAdmin],
     ["settings", "Settings", "sliders", isAdmin],
+    ["backup", "Backup & restore", "download", isAdmin],
     ["audit", "Audit log", "audit", isAdmin],
   ]],
 ];
@@ -638,10 +644,11 @@ function route() {
   clear(shellEls.content).appendChild(content);
   const pages = { monitor: pageMonitor, stations: pageStations, ensemble: pageEnsemble, linking: pageLinking, announcements: pageAnnouncements, schedule: pageSchedule,
     data: pageData, dmb: pageDmb, outputs: pageOutputs, checks: pageChecks, changes: pageChanges, files: pageFiles,
-    import: pageImport, users: pageUsers, settings: pageSettings, audit: pageAudit, account: pageAccount };
+    import: pageImport, users: pageUsers, settings: pageSettings, audit: pageAudit, account: pageAccount,
+    dash: pageDashboard, cumap: pageCuMap, backup: pageBackup };
   let fn = pages[key] || pageMonitor;
-  if (!isViewer() && key !== "account") fn = pageMonitor;
-  if (!S.configured && isViewer() && !["import", "users", "settings", "audit", "account"].includes(key)) fn = isAdmin() ? pageImport : pageNotConfigured;
+  if (!isViewer() && key !== "account" && key !== "dash") fn = pageMonitor;
+  if (!S.configured && isViewer() && !["import", "users", "settings", "audit", "account", "backup"].includes(key)) fn = isAdmin() ? pageImport : pageNotConfigured;
   Promise.resolve(fn(content, parts.slice(1))).catch((e) => {
     if (!(e instanceof ApiError)) { console.error(e); toast("Something went wrong rendering this page.", "error"); }
   });
@@ -2372,6 +2379,8 @@ async function pageImport(root) {
       h("div", { class: "card card-pad stack" }, field("Folder", h("div", { class: "row" }, rootInp,
         btn("Browse", { cls: "ghost", icon: "folder", onclick: async () => { const f = await fileBrowser({ title: "Choose the mux folder", start: rootInp.value || "/" }); if (f) { rootInp.value = f; scan(); } } }),
         btn("Scan", { cls: "primary", icon: "search", onclick: () => scan() })))),
+    isAdmin() && !S.configured ? h("div", { class: "banner blue mt" }, icon("info"), h("div", { class: "grow" }, "Moving from another server? ",
+      h("a", { href: "#/backup" }, "Restore a backup"), " instead.")) : null,
     h("div", { class: "section-gap" }), result);
   if (rootInp.value) scan();
 }
@@ -2606,6 +2615,286 @@ function updatesCard() {
 }
 
 /* ============================== audit / account ============================== */
+
+/* ============================== dashboard (phone-sized overview) ============================== */
+
+const DASH_RANK = { error: 0, warning: 1, unknown: 2, ok: 3 };
+
+async function pageDashboard(root) {
+  setCrumbs("Dashboard");
+  const head = h("div", { class: "stack" });
+  const list = h("div", { class: "dash-list" });
+  const foot = h("div");
+  let onlyProblems = false;
+  let d = null;
+  const lvl = (v) => {
+    const bar = h("div", { class: "dash-lvl" });
+    for (const ch of ["l", "r"]) {
+      const f = h("i", { class: "dash-lvl-fill" });
+      const x = v ? v[ch] : null;
+      f.style.width = dbToPct(x) + "%";
+      if (x != null && x > -3) f.classList.add("hot"); else if (x != null && x > -12) f.classList.add("warm");
+      bar.appendChild(h("span", { class: "dash-lvl-row" }, f));
+    }
+    return bar;
+  };
+  const draw = () => {
+    if (!d) return;
+    const n = { ok: 0, warning: 0, error: 0 };
+    for (const s of d.stations) if (n[s.state] != null) n[s.state]++;
+    const pct = d.cu_total ? Math.min(100, 100 * d.cu_used / d.cu_total) : 0;
+    const cu = h("div", { class: "dash-cu" }, h("i"));
+    cu.firstChild.style.width = pct + "%";
+    put(clear(head),
+      h("div", { class: "page-head" }, h("div", null, h("h1", null, d.ensemble || "Multiplex"),
+        h("p", null, `${d.stations.length} station${d.stations.length === 1 ? "" : "s"} · updated ${new Date(d.ts * 1000).toLocaleTimeString()}`))),
+      h("div", { class: "dash-sum" },
+        h("button", { class: "dash-pill red" + (onlyProblems ? " on" : ""), onclick: () => { onlyProblems = !onlyProblems; draw(); } }, h("b", null, n.error), "problems"),
+        h("span", { class: "dash-pill amber" }, h("b", null, n.warning), "warnings"),
+        h("span", { class: "dash-pill green" }, h("b", null, n.ok), "fine"),
+        d.dabmux ? h("span", { class: "dash-pill " + (d.dabmux.ok ? "green" : "red") }, h("i", { class: "dot " + (d.dabmux.ok ? "green" : "red") }), d.dabmux.ok ? "odr-dabmux up" : "odr-dabmux down") : null),
+      d.cu_total ? h("a", { class: "dash-cu-row", href: "#/cumap" }, h("span", null, "Capacity"), cu, h("b", { class: "mono" }, `${d.cu_used}/${d.cu_total}`)) : null,
+      d.draft ? h("a", { class: "banner amber", href: "#/changes" }, icon("zap"), h("div", { class: "grow" }, "There are unapplied changes. Tap to review.")) : null);
+    const rows = d.stations.filter((s) => !onlyProblems || s.state === "error" || s.state === "warning")
+      .sort((a, b) => (DASH_RANK[a.state] ?? 9) - (DASH_RANK[b.state] ?? 9));
+    clear(list);
+    if (!rows.length) list.appendChild(h("div", { class: "empty" }, onlyProblems ? "No problems right now." : "No stations."));
+    for (const s of rows) {
+      const ann = s.announcement && s.announcement.length;
+      list.appendChild(h("a", { class: "dash-row " + s.state, href: `#/monitor/${encodeURIComponent(s.id)}` },
+        h("i", { class: "dash-state" }),
+        h("div", { class: "dash-main" },
+          h("div", { class: "dash-top" }, h("b", { class: "ellipsis" }, s.label || s.id),
+            ann ? h("span", { class: "chip amber" }, icon("alert"), s.announcement.join(", ")) : null,
+            s.pty_name ? h("span", { class: "chip" + (s.dynamic_pty ? " blue" : "") }, s.pty_name) : null,
+            s.pty_pending != null ? h("span", { class: "chip amber" }, "→ PTY " + s.pty_pending) : null),
+          h("div", { class: "dash-sub small muted ellipsis" },
+            s.alerts.length ? h("span", { class: s.state === "error" ? "text-red" : "text-amber" }, s.alerts.map((a) => a.msg).join(" · "))
+              : (s.dls || [s.codec, s.bitrate ? s.bitrate + " kbps" : null, s.kind !== "audio" ? s.kind : null].filter(Boolean).join(" · ")))),
+        s.kind === "audio" ? lvl(s.levels) : h("span", { class: "chip" }, s.kind)));
+    }
+    put(clear(foot), d.offair && d.offair.length ? h("div", { class: "card card-pad stack tight mt" }, h("div", { class: "small muted" }, "Off air"),
+      h("div", { class: "row wrap" }, d.offair.map((x) => h("a", { class: "chip", href: `#/stations/${encodeURIComponent(x.id)}` }, x.label || x.id)))) : null);
+  };
+  put(root, head, list, foot);
+  const poll = async () => {
+    try { d = await api("GET", "/api/dashboard", undefined, { quiet: !!d }); draw(); } catch (e) { /* offline */ }
+    if (location.hash.replace(/^#\/?/, "").split("/")[0] === "dash") S.monTimer = setTimeout(poll, 2000);
+  };
+  await poll();
+}
+
+/* ============================== CU map ============================== */
+
+async function pageCuMap(root) {
+  setCrumbs("CU map");
+  let m = await api("GET", "/api/cu-map");
+  const supported = m.positions_supported;
+  let pending = {};           // subchannel uid -> "" | "end" | "<CU>"
+  let preview = null;         // map after the pending changes
+  const ro = !isEditor();
+  const box = h("div", { class: "stack" });
+  const cur = () => preview || m;
+  const colours = () => { const c = stationColours(m.subchannels.map((x) => ({ id: x.station || x.uid }))); Object.assign(S.colours, c); return c; };
+
+  const axis = () => h("div", { class: "cum-axis" }, [0, 216, 432, 648, 864].map((n) => { const t = h("span", null, n); t.style.left = (100 * n / 864) + "%"; return t; }));
+
+  const bar = (subs, key, { editable = false, title }) => {
+    const col = colours();
+    const track = h("div", { class: "cum-track" + (editable ? " edit" : "") });
+    for (const s of subs) {
+      const start = s[key];
+      if (start == null) continue;
+      const seg = h("div", { class: "cum-seg" + (s.kind !== "audio" ? " data" : "") + (editable && pending[s.uid] !== undefined ? " changed" : ""),
+        title: `${s.label}: CU ${start}–${start + s.cu - 1} (${s.cu} CU)` + (s.pinned ? (s.pinned === "end" ? ", fixed at the end" : ", fixed") : "") });
+      seg.style.left = (100 * start / m.total) + "%";
+      seg.style.width = (100 * s.cu / m.total) + "%";
+      seg.style.setProperty("--c", col[s.station || s.uid]);
+      if (s.pinned) seg.appendChild(h("i", { class: "cum-pin" + (s.pinned === "end" ? " end" : "") }));
+      if (s.cu / m.total > 0.05) seg.appendChild(h("span", { class: "cum-label" }, s.shortlabel || s.label));
+      if (editable) dragSeg(seg, s, track);
+      track.appendChild(seg);
+    }
+    return h("div", { class: "stack tight" }, h("div", { class: "row small" }, h("b", null, title)), track, axis());
+  };
+
+  // drag a segment along the bar: it gets a fixed start CU where it is dropped
+  const dragSeg = (seg, s, track) => {
+    seg.addEventListener("pointerdown", (ev) => {
+      if (ev.button !== 0) return;
+      ev.preventDefault();
+      seg.setPointerCapture(ev.pointerId);
+      const w = track.getBoundingClientRect().width;
+      const x0 = ev.clientX, s0 = s.start;
+      let to = s0;
+      seg.classList.add("dragging");
+      const move = (e) => {
+        to = Math.max(0, Math.min(m.total - s.cu, Math.round(s0 + (e.clientX - x0) * m.total / w)));
+        seg.style.left = (100 * to / m.total) + "%";
+        seg.title = `CU ${to}–${to + s.cu - 1}`;
+      };
+      const up = () => {
+        seg.removeEventListener("pointermove", move);
+        seg.classList.remove("dragging");
+        if (to !== s0) { pending[s.uid] = String(to); runPreview(); }
+      };
+      seg.addEventListener("pointermove", move);
+      seg.addEventListener("pointerup", up, { once: true });
+      seg.addEventListener("pointercancel", up, { once: true });
+    });
+  };
+
+  const runPreview = async () => {
+    if (!Object.keys(pending).length) { preview = null; draw(); return; }
+    try { preview = await api("POST", "/api/cu-map/preview", { positions: pending }); } catch (e) { preview = null; }
+    draw();
+  };
+
+  const posCell = (s) => {
+    const v = pending[s.uid] !== undefined ? pending[s.uid] : s.pinned;
+    const mode = sel(v === "" ? "auto" : v === "end" ? "end" : "fixed", [["auto", "Auto"], ["end", "At the end"], ["fixed", "Fixed at"]], { disabled: ro, "aria-label": "Position" });
+    const at = inp(v !== "end" && v !== "" ? v : (s.start ?? ""), { type: "number", min: 0, max: 863, class: "cum-at", disabled: ro, "aria-label": "Start CU" });
+    at.classList.toggle("hidden", mode.value !== "fixed");
+    const set = () => {
+      at.classList.toggle("hidden", mode.value !== "fixed");
+      const nv = mode.value === "auto" ? "" : mode.value === "end" ? "end" : String(at.value || "");
+      if (mode.value === "fixed" && nv === "") return;
+      if (nv === s.pinned) delete pending[s.uid]; else pending[s.uid] = nv;
+      runPreview();
+    };
+    mode.addEventListener("change", set);
+    at.addEventListener("change", set);
+    return h("div", { class: "row tight" }, mode, at);
+  };
+
+  const draw = () => {
+    const c = cur();
+    const subs = c.subchannels;
+    const n = Object.keys(pending).length;
+    const liveMoves = c.moves.filter((x) => subs.find((s) => s.uid === x.uid && s.on_air));
+    put(clear(box),
+      supported === false ? h("div", { class: "banner amber" }, icon("alert"), h("div", { class: "grow" },
+        "The running odr-dabmux ignores fixed positions and packs subchannels in file order. Build the manager's odr-dabmux under ",
+        h("a", { href: "#/settings" }, "Settings → odr-dabmux"), " to use this.")) : null,
+      h("div", { class: "card card-pad stack" },
+        bar(m.subchannels, "live_start", { title: m.measured ? "On air now (from odr-dabmux)" : "On air now (worked out from the config)" }),
+        bar(subs, "start", { title: n ? "After your changes" : (m.draft ? "After Apply (draft)" : "Layout"), editable: !ro }),
+        h("div", { class: "row small muted wrap" }, h("span", { class: "lg-key solid" }), "Station", h("span", { class: "lg-key data" }), "Data service",
+          h("i", { class: "cum-pin legend" }), "Fixed position", h("span", { class: "spacer" }), `${c.used} / ${c.total} CU used`),
+        ro ? null : h("div", { class: "small muted" }, "Drag a block to give it a fixed start CU, or set positions in the list below. Fixed blocks stay where they are when other subchannels are added or removed.")),
+      c.error ? h("div", { class: "banner red" }, icon("alert"), h("div", { class: "grow" }, c.error)) : null,
+      liveMoves.length ? h("div", { class: "banner amber" }, icon("alert"), h("div", { class: "grow stack tight" },
+        h("b", null, `${liveMoves.length} station${liveMoves.length === 1 ? "" : "s"} on air would move:`),
+        h("ul", { class: "tight" }, liveMoves.map((x) => h("li", null, `${x.label}: CU ${x.from} → ${x.to}`))),
+        h("span", { class: "small" }, "Receivers retune to the new layout, so listeners on these stations hear a short break when it is applied."))) :
+        (n && !c.error ? h("div", { class: "banner blue" }, icon("check"), "No station on air moves.") : null),
+      h("div", { class: "card" }, h("div", { class: "table-wrap" }, h("table", { class: "cum-table" },
+        h("thead", null, h("tr", null, h("th", null, ""), h("th", null, "Subchannel"), h("th", null, "CU"), h("th", null, "Start"), h("th", null, "Position"))),
+        h("tbody", null, [...subs].sort((a, b) => (a.start ?? 9999) - (b.start ?? 9999)).map((s) => {
+          const live = s.live_start, now = s.start;
+          return h("tr", { class: pending[s.uid] !== undefined ? "changed" : "" }, h("td", null, stDot(s.station || s.uid)),
+            h("td", null, h("b", null, s.label), s.on_air ? null : h("span", { class: "chip amber ml" }, "new")),
+            h("td", { class: "mono" }, s.cu),
+            h("td", { class: "mono" }, now == null ? "—" : String(now), live != null && now != null && live !== now ? h("span", { class: "muted" }, ` (now ${live})`) : null),
+            h("td", null, posCell(s)));
+        }))))),
+      ro ? null : h("div", { class: "row" }, h("span", { class: "spacer" }),
+        btn("Reset", { cls: "ghost", disabled: !n, onclick: () => { pending = {}; preview = null; draw(); } }),
+        btn(`Save to draft${n ? ` (${n})` : ""}`, { cls: "primary", icon: "check", disabled: !n || !!c.error, onclick: async () => {
+          try {
+            m = await api("PUT", "/api/cu-map", { positions: pending });
+            pending = {}; preview = null; draw(); pokeStatus();
+            toast("Saved to the draft. Apply it under Changes.", "ok");
+          } catch (e) { /* toasted */ }
+        } })));
+  };
+  put(root, h("div", { class: "page-head" }, h("div", null, h("h1", null, "CU map"),
+    h("p", null, "Where each subchannel sits in the 864 capacity units, now and after Apply."))), box);
+  draw();
+}
+
+/* ============================== whole-setup backup ============================== */
+
+async function pageBackup(root) {
+  setCrumbs("Backup & restore");
+  const keys = toggle("Include stream keys and passwords in URLs", false);
+  const users = toggle("Include users (with their password hashes)", false);
+  const pad = toggle("Include DLS text files and slides", false);
+  const warn = h("div");
+  const syncWarn = () => put(clear(warn), keys.box.checked || users.box.checked ? h("div", { class: "banner amber" }, icon("lock"),
+    h("div", { class: "grow" }, "This file will contain secrets. Keep it somewhere safe.")) : null);
+  keys.box.addEventListener("change", syncWarn); users.box.addEventListener("change", syncWarn);
+  const download = () => {
+    const q = new URLSearchParams({ keys: keys.box.checked ? 1 : 0, users: users.box.checked ? 1 : 0, pad: pad.box.checked ? 1 : 0 });
+    const a = h("a", { href: "/api/setup-backup?" + q, download: "" });
+    document.body.appendChild(a); a.click(); a.remove();
+  };
+  const out = h("div", { class: "stack" });
+  const file = h("input", { type: "file", accept: ".zip,application/zip", class: "hidden" });
+  const pick = btn("Choose backup file…", { icon: "upload", onclick: () => file.click() });
+  file.addEventListener("change", async () => {
+    const f = file.files[0];
+    file.value = "";
+    if (!f) return;
+    put(clear(out), h("div", { class: "muted" }, "Reading the backup…"));
+    let r;
+    try { r = await api("POST", "/api/setup-backup/inspect", f, { form: true }); } catch (e) { clear(out); return; }
+    showRestore(r);
+  });
+  const showRestore = (r) => {
+    const inc = r.includes || {};
+    const parts = {
+      config: toggle(`Mux and encoder config (${1 + r.supervisor.length} file${r.supervisor.length ? "s" : ""})`, true),
+      dynpty: r.dynpty ? toggle(`Dynamic PTY rules (${r.dynpty})`, true) : null,
+      schedule: r.schedule ? toggle(`Scheduled changes (${r.schedule})`, true) : null,
+      pad: r.pad ? toggle(`DLS files and slides (${r.pad})`, true) : null,
+      users: r.users ? toggle(`Users (${r.users}; ones that already exist here are left alone)`, false) : null,
+      settings: r.settings ? toggle("Manager settings (paths, restart commands…: only if this is the same kind of server)", false) : null,
+    };
+    const folder = inp("", { class: "mono", placeholder: "/home/dab/mux" });
+    const go = btn(r.configured ? "Restore into the draft" : "Restore and import", { cls: "primary", icon: "upload", onclick: async () => {
+      const body = { parts: Object.fromEntries(Object.entries(parts).filter(([, t]) => t).map(([k, t]) => [k, t.box.checked])) };
+      if (!r.configured) body.root = folder.value;
+      const msg = r.configured ? "The config goes into the draft so you can check the changes before you Apply. Rules, schedule and users (if ticked) are restored straight away."
+        : "The config files are written into the folder you chose and imported.";
+      if (!(await confirmDialog(msg, { okText: "Restore", title: "Restore this backup?" }))) return;
+      let res;
+      try { res = await api("POST", "/api/setup-backup/restore", body); } catch (e) { return; }
+      pokeStatus();
+      put(clear(out), h("div", { class: "card card-pad stack" }, h("div", { class: "banner blue" }, icon("check"), h("div", { class: "grow" }, "Restored.")),
+        h("ul", { class: "tight" }, res.log.map((x) => h("li", null, x))),
+        res.notes.length ? h("div", { class: "banner amber" }, icon("alert"), h("ul", { class: "tight grow" }, res.notes.map((x) => h("li", null, x)))) : null,
+        h("div", { class: "row" }, h("span", { class: "spacer" }),
+          res.draft && res.draft.pending ? btn("Review & apply", { cls: "primary", icon: "zap", onclick: () => { location.hash = "#/changes"; } }) : null,
+          !r.configured ? btn("Go to the stations", { cls: "primary", onclick: () => { S.configured = true; boot(); location.hash = "#/stations"; } }) : null)));
+    } });
+    put(clear(out), h("div", { class: "card card-pad stack" },
+      h("div", { class: "stats" }, [["Mux", r.ensemble || "?"], ["Stations", r.stations ?? "?"], ["Made", r.created ? new Date(r.created * 1000).toLocaleString() : "?"], ["Version", r.app_version || "?"]]
+        .map(([k, v]) => h("div", { class: "stat" }, h("span", null, k), h("b", { class: "ellipsis" }, v)))),
+      r.masked_keys ? h("div", { class: "banner amber" }, icon("lock"), h("div", { class: "grow" },
+        `Stream keys were left out of this backup (${r.masked_keys}). Ones whose URL matches a station here are kept; any others must be typed in again.`)) : null,
+      h("div", { class: "field" }, h("label", null, "What to restore"), h("div", { class: "list-check" }, Object.values(parts).filter(Boolean).map((t) => t.el))),
+      r.configured && r.target ? h("details", null, h("summary", null, "Where the files go"),
+        h("ul", { class: "tight small mono" }, h("li", null, `${r.mux} → ${r.target.mux}`),
+          r.target.sups.map((x) => h("li", { class: x.path ? "" : "text-amber" }, `${x.rel} → ${x.path || "no matching file here: left out"}`)))) : null,
+      !r.configured ? field("Folder to put the mux in", h("div", { class: "row" }, folder,
+        btn("Browse", { cls: "ghost", icon: "folder", onclick: async () => { const f = await fileBrowser({ title: "Choose an empty folder", start: folder.value || "/" }); if (f) folder.value = f; } })),
+        { hint: `It was ${r.project_root || "?"} on the old server; paths inside the files are changed to the new folder. Supervisor files from outside that folder go into supervisor/ in it.` }) : null,
+      h("div", { class: "row" }, h("span", { class: "spacer" }), go)));
+  };
+  put(root, h("div", { class: "page-head" }, h("div", null, h("h1", null, "Backup & restore"),
+    h("p", null, "The whole setup in one file: for a new server, or to get back after a crash."))),
+    S.configured ? h("div", { class: "card card-pad stack" }, h("h3", null, "Download a backup"),
+      h("p", { class: "small muted" }, "Mux config, encoder (supervisor) files, dynamic PTY rules, the schedule and the manager's settings. Apply history and the audit log stay on this server."),
+      h("div", { class: "list-check" }, keys.el, users.el, pad.el), warn,
+      h("div", { class: "row" }, h("span", { class: "spacer" }), btn("Download", { cls: "primary", icon: "download", onclick: download }))) : null,
+    h("div", { class: "section-gap" }),
+    h("div", { class: "card card-pad stack" }, h("h3", null, "Restore"),
+      h("p", { class: "small muted" }, S.configured ? "The restored config goes into the draft first, so you see every change before it goes on air."
+        : "No mux on this server yet: the backup's files are written into a folder you choose and imported."),
+      h("div", { class: "row" }, pick, file)),
+    h("div", { class: "section-gap" }), out);
+}
 
 async function pageAudit(root) {
   setCrumbs("Audit log");

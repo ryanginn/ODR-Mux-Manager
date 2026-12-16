@@ -15,6 +15,14 @@ it imports what is there, without changing anything until you click **Apply**.
   - DLS and slides **decoded from the mux's own EDI output**, i.e. what is really broadcast
   - the CU bar, with unapplied changes shown striped
   - silence, dead-encoder and no-data alerts; stations with problems sort to the top
+- **Dashboard** (made for phones): every station in one list, problems first, with its PTY (and a
+  dynamic PTY change that's waiting), any announcement it is sending, L/R levels and DLS; plus
+  capacity used, odr-dabmux up/down, off-air stations and a reminder of unapplied changes.
+  Station monitors see their own stations only.
+- **CU map**: where every subchannel sits in the 864 CU, on air now and after Apply. Drag a block
+  (or pick in the list) to fix its start CU or put it at the end; the page shows which on-air
+  stations would move before anything is saved, and saves to the draft like any other change.
+  Needs odr-dabmux built with the manager's patches; a stock one ignores fixed positions.
 - **Stations**:
   - edit service, subchannel/protection (live CU), components and secondary components
   - encoders: GStreamer/VLC/ALSA/JACK/file input, picked from what your odr-audioenc build supports
@@ -74,6 +82,12 @@ it imports what is there, without changing anything until you click **Apply**.
   - writes files atomically, then `supervisorctl reread/update` (only changed encoders restart)
     and restarts odr-dabmux when the mux changed
   - **one-click rollback**, folder moves included
+- **Backup & restore** (admin): the whole setup as one .zip: mux and supervisor files, dynamic PTY
+  rules, the schedule and the manager's settings, optionally users (password hashes), stream keys and
+  PAD content (DLS files, slides). Stream keys are left out unless you tick them; on restore they are
+  filled back in from the server where the URL matches. On a server that already has a mux the
+  config is restored into the draft, so you see the diff and Apply it as usual; on a new server it
+  is written into an empty folder you choose, paths are moved to that folder, and it is imported.
 - **Users**:
   - admin, editor, viewer (read-only), and **station monitor**: confidence monitoring of assigned
     stations only (levels, DLS, slides, encoder state), filtered server-side

@@ -291,6 +291,99 @@ def overview():
     return jsonify(out)
 
 
+# ===================================================================== CU map (positions)
+def _cu_map(p, positions=None) -> dict:
+    """Where each subchannel of `p` sits now (on air) and after Apply, and which ones move.
+    `positions` {subchannel uid: '' | 'end' | CU} changes fixed positions first (preview)."""
+    if positions:
+        if not isinstance(positions, dict):
+            raise ApiError('positions must be an object.')
+        for uid, v in positions.items():
+            sc = p.subchannel(uid)
+            if sc is None:
+                raise ApiError(f'Subchannel {uid} not found.', 404)
+            try:
+                ops.set_start_address(sc, v)
+            except ops.OpError as e:
+                raise ApiError(f'{uid}: {e}')
+    live = ws().live()
+    by_sub = {s['subchannel_uid']: s for s in p.stations()}
+    live_by_sub = {s['subchannel_uid']: s for s in live.stations()}
+    on_air = ws().on_air_layout(live)
+    try:
+        before = {k: v[0] for k, v in (on_air or live.cu_layout()).items()}
+    except ValueError:
+        before = {}
+    out = {'total': TOTAL_CU, 'measured': bool(on_air), 'error': None, 'moves': [], 'subchannels': []}
+    try:
+        after = {k: v[0] for k, v in p.cu_layout(before if on_air else None).items()}
+    except ValueError as e:
+        after, out['error'] = {}, str(e)
+    for sc in p.subchannels():
+        s = by_sub.get(sc.key) or {}
+        try:
+            pin = p.fixed_start(sc)
+        except ValueError:
+            pin = None
+        out['subchannels'].append({
+            'uid': sc.key, 'station': s.get('id'), 'label': s.get('label') or sc.key, 'shortlabel': s.get('shortlabel'),
+            'kind': s.get('kind') or 'data', 'cu': p.subch_cu(sc), 'pinned': '' if pin is None else str(pin),
+            'start': after.get(sc.key), 'live_start': before.get(sc.key), 'on_air': sc.key in live_by_sub})
+        if sc.key in before and sc.key in after and before[sc.key] != after[sc.key]:
+            out['moves'].append({'uid': sc.key, 'label': s.get('label') or sc.key, 'from': before[sc.key], 'to': after[sc.key]})
+    out['used'] = sum(x['cu'] for x in out['subchannels'])
+    return out
+
+
+@bp.get('/api/cu-map')
+@require('viewer')
+def cu_map():
+    _need_project()
+    out = _cu_map(ws().draft())
+    if out['measured']:
+        out['positions_supported'] = True        # only the manager's odr-dabmux reports its layout
+    else:
+        from ..livectl import RCError, RemoteControl
+        try:
+            rc = RemoteControl.from_project(ws().live(), cfg())
+            if rc is not None:
+                rc.timeout = 1.0
+            out['positions_supported'] = bool(rc.features().get('layout')) if rc is not None else None
+        except (RCError, OSError, RuntimeError):
+            out['positions_supported'] = None
+    out['draft'] = ws().draft_info().get('pending', False)
+    return jsonify(out)
+
+
+@bp.post('/api/cu-map/preview')
+@require('editor')
+def cu_map_preview():
+    _need_project()
+    return jsonify(_cu_map(ws().draft(), json_body().get('positions') or {}))
+
+
+@bp.put('/api/cu-map')
+@require('editor')
+def cu_map_save():
+    _need_project()
+    positions = json_body().get('positions') or {}
+    if not isinstance(positions, dict) or not positions:
+        raise ApiError('Nothing to change.')
+    check = _cu_map(ws().draft(), positions)
+    if check['error']:
+        raise ApiError(check['error'])
+
+    def fn(p):
+        for uid, v in positions.items():
+            sc = p.subchannel(uid)
+            if sc is None:
+                raise ops.OpError(f'Subchannel {uid} not found.')
+            ops.set_start_address(sc, v)
+        return []
+    _edit(fn, 'CU positions: ' + ', '.join(f'{k}={v or "auto"}' for k, v in positions.items()))
+    return cu_map()
+
+
 @bp.get('/api/monitor')
 @require()
 def monitor_snapshot():
@@ -307,6 +400,73 @@ def monitor_snapshot():
         for v in st.values():
             v.pop('stats_error', None)
             v.pop('buffer', None)
+    return jsonify(out)
+
+
+_ANN_CACHE = {'ts': 0, 'rows': None}
+
+
+def _active_announcements(live) -> dict:
+    """{subchannel uid: [cluster names switched on]} from the running mux (cached 3 s; {} when unknown)."""
+    from ..livectl import RCError, RemoteControl
+    now = time.time()
+    if now - _ANN_CACHE['ts'] < 3 and _ANN_CACHE['rows'] is not None:
+        return _ANN_CACHE['rows']
+    rows = {}
+    clusters = _clusters(live)
+    if clusters:
+        try:
+            rc = RemoteControl.from_project(live, cfg())
+            if rc is not None:
+                rc.timeout = 1.0
+                for c in clusters:
+                    if rc.get(c.key, 'active').strip() in ('1', 'true'):
+                        rows.setdefault(c.get('subchannel'), []).append(c.key)
+        except (RCError, OSError, RuntimeError):
+            rows = {}
+    _ANN_CACHE.update(ts=now, rows=rows)
+    return rows
+
+
+@bp.get('/api/dashboard')
+@require()
+def dashboard():
+    """One-screen summary for phones: every station's state, PTY, announcement and levels."""
+    from ..dynpty import PTY_NAMES
+    _need_project()
+    u = current_user()
+    live = ws().live()
+    allowed = allowed_stations(u)
+    snap = mon().get() if mon() else {'stations': {}}
+    d = dyn()
+    dstat = d.status if d else {}
+    ann = _active_announcements(live)
+    rows = []
+    for s in live.stations():
+        if allowed is not None and s['id'] not in allowed:
+            continue
+        m = snap.get('stations', {}).get(s['id']) or {}
+        ds = dstat.get(s['id']) or {}
+        pty = parse_int(((s.get('service') or {}).get('pty')), None)
+        if ds.get('on_air') is not None and not ds.get('error'):
+            pty = ds['on_air']
+        alerts = m.get('alerts') or []
+        state = 'error' if any(a.get('sev') == 'error' for a in alerts) else \
+            'warning' if alerts else 'ok' if m else 'unknown'
+        dls = m.get('dls')
+        rows.append({'id': s['id'], 'label': s['label'], 'shortlabel': s.get('shortlabel'), 'kind': s['kind'],
+                     'codec': s.get('codec'), 'bitrate': s.get('bitrate'), 'cu': s['cu'], 'feed': s.get('feed'),
+                     'state': state, 'alerts': [{'sev': a.get('sev'), 'msg': a.get('msg')} for a in alerts],
+                     'levels': m.get('levels'), 'audio': (m.get('audio') or {}).get('state'),
+                     'pty': pty, 'pty_name': PTY_NAMES[pty] if isinstance(pty, int) and 0 <= pty < 32 else None,
+                     'pty_pending': ds.get('pending'), 'dynamic_pty': bool(ds),
+                     'announcement': ann.get(s['subchannel_uid']) or [],
+                     'dls': (dls or {}).get('text') if isinstance(dls, dict) else dls})
+    out = {'ts': time.time(), 'ensemble': live.ensemble().get('label') or '', 'stations': rows}
+    if is_viewer(u):
+        out.update(cu_used=live.cu_used(), cu_total=TOTAL_CU, dabmux=snap.get('dabmux'),
+                   offair=[{'id': x['id'], 'label': x['label']} for x in ops.offair_stations(live)],
+                   draft=ws().draft_info().get('pending', False))
     return jsonify(out)
 
 
@@ -1304,6 +1464,199 @@ def rollback(bid):
         ws().end()
     audit('rollback', bid, {'ok': res['ok']})
     return jsonify(res), (200 if res['ok'] else 500)
+
+
+# ===================================================================== whole-setup backup
+RESTORE_MAX = 64 * 1024 * 1024
+RESTORE_PARTS = ('config', 'dynpty', 'schedule', 'settings', 'users', 'pad')
+
+
+def _upload_path():
+    return Path(cfg()['state_dir']) / 'restore-upload.zip'
+
+
+def _user_rows_export():
+    rows = []
+    for u in db.q('SELECT * FROM users ORDER BY username'):
+        rows.append({k: u[k] for k in ('username', 'display_name', 'pw_hash', 'role', 'disabled', 'must_change_pw')}
+                    | {'stations': [r['station'] for r in db.q('SELECT station FROM user_stations WHERE user_id = ?',
+                                                               (u['id'],))]})
+    return rows
+
+
+@bp.get('/api/setup-backup')
+@require('admin')
+def setup_backup_export():
+    """Download the whole setup as one .zip."""
+    from .. import backup
+    _need_project()
+    flag = lambda k: request.args.get(k) in ('1', 'true', 'yes')
+    sch = sched()
+    data = backup.export(ws(), cfg(), SETTING_KEYS, keys=flag('keys'), users=flag('users'), pad=flag('pad'),
+                         dynpty=dyn().configs() if dyn() else None,
+                         schedule=sch.load() if sch else None,
+                         user_rows=_user_rows_export() if flag('users') else None)
+    label = re.sub(r'[^A-Za-z0-9_-]+', '-', ws().live().ensemble().get('label') or 'mux').strip('-') or 'mux'
+    name = f'odr-mux-manager-{label}-{time.strftime("%Y%m%d-%H%M")}.zip'
+    audit('setup.export', name, {k: flag(k) for k in ('keys', 'users', 'pad')})
+    resp = make_response(data)
+    resp.headers['Content-Type'] = 'application/zip'
+    resp.headers['Content-Disposition'] = f'attachment; filename="{name}"'
+    resp.headers['Cache-Control'] = 'no-store'
+    return resp
+
+
+def _restore_summary(arc):
+    from .. import backup
+    out = arc.summary()
+    out['configured'] = ws().configured
+    if ws().configured:
+        live = ws().live()
+        cur = {'mux_path': str(cfg()['mux_path']), 'sups': list(live.texts()['sups'])}
+        plan = backup.plan_files(arc, cfg()['project_root'], cur)
+        out['target'] = {'root': cfg()['project_root'], 'mux': plan['mux'],
+                         'sups': [{'rel': k, 'path': v} for k, v in plan['sups'].items()]}
+    return out
+
+
+@bp.post('/api/setup-backup/inspect')
+@require('admin')
+def setup_backup_inspect():
+    """Upload a backup .zip (raw body) and see what is in it."""
+    from .. import backup
+    try:
+        request.max_content_length = RESTORE_MAX
+    except (AttributeError, TypeError):
+        pass
+    data = request.get_data(cache=False)
+    if not data:
+        raise ApiError('No file received.')
+    try:
+        arc = backup.Archive(data)
+        out = _restore_summary(arc)
+    except backup.BackupError as e:
+        raise ApiError(str(e))
+    p = _upload_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(p) + '.tmp', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'wb') as f:
+        f.write(data)
+    os.replace(str(p) + '.tmp', p)
+    return jsonify(out)
+
+
+@bp.post('/api/setup-backup/restore')
+@require('admin')
+def setup_backup_restore():
+    """Restore the uploaded backup. With a mux here, the config goes into the draft (review, Apply);
+    on a new server, the files are written into the empty folder `root` and imported."""
+    from .. import backup
+    data = json_body()
+    parts = {k: bool((data.get('parts') or {}).get(k)) for k in RESTORE_PARTS}
+    if not any(parts.values()):
+        raise ApiError('Pick something to restore.')
+    try:
+        arc = backup.Archive(_upload_path().read_bytes())
+    except FileNotFoundError:
+        raise ApiError('Upload the backup file again.', 409)
+    except backup.BackupError as e:
+        raise ApiError(str(e))
+    log, notes = [], []
+    c = cfg()
+    try:
+        if parts['config'] or parts['pad']:
+            if ws().configured:
+                root = c['project_root']
+            else:
+                root = os.path.realpath(_str(data, 'root', 1024, True, 'Folder'))
+                if not os.path.isdir(root):
+                    raise ApiError('Folder not found.', 404)
+                if not parts['config']:
+                    raise ApiError('On a new server, restore the mux config too.')
+        if parts['config']:
+            if ws().configured:
+                if ws().progress.get('running'):
+                    raise ApiError('An Apply is running: try again when it is done.', 409)
+                live = ws().live()
+                lt = live.texts()
+                cur = {'mux_path': str(c['mux_path']), 'sups': list(lt['sups']), 'texts': lt}
+                texts, plan, n = backup.restore_texts(arc, root, cur)
+                notes += n
+                try:
+                    changed = ws().replace_draft(texts, current_user()['username'], 'restored a setup backup')
+                except Exception as e:
+                    raise ApiError(f'The backup could not be read: {e}')
+                log.append('the backup is in the draft: review it under Draft and Apply' if changed
+                           else 'the config in the backup is the same as the live one')
+            else:
+                texts, plan, n = backup.restore_texts(arc, root, None)
+                notes += n
+                log += backup.write_new(texts, plan)
+                sups = list(texts['sups'])
+                Project.load(root, plan['mux'], sups)
+                c.update(project_root=root, mux_path=plan['mux'], supervisor_paths=sups)
+                cfgmod.save(c)
+                if mon():
+                    mon()._project_cache = (0, None)
+                log.append('imported the restored mux: Apply is not needed, but start the encoders and '
+                           'odr-dabmux (or reload supervisor) to put it on air')
+                if sups:
+                    notes.append('supervisord must load ' + ', '.join(sups) + ' (an [include] in its config) '
+                                 'for the encoders to run')
+        if parts['pad']:
+            log += backup.restore_pad(arc, root)
+        if parts['dynpty'] and dyn():
+            conf = arc.json('state/dynpty.json') or {}
+            dp = dyn()
+            for k in list(dp.configs()):
+                if k not in conf:
+                    dp.put(k, None)
+            for k, v in conf.items():
+                if isinstance(v, dict):
+                    dp.put(str(k), v)
+            log.append(f'dynamic PTY rules restored ({len(conf)})')
+        if parts['schedule'] and sched():
+            ev = (arc.json('state/schedule.json') or {}).get('events') or []
+            s = sched()
+            with s.lock:
+                d = s.load()
+                d['events'] = [e for e in ev if isinstance(e, dict)]
+                s.save(d)
+            log.append(f'schedule restored ({len(ev)} events)')
+        if parts['settings']:
+            st = arc.json('state/settings.json') or {}
+            for k, typ in SETTING_KEYS.items():
+                if k in st and (st[k] is None or isinstance(st[k], typ) or (typ is float and isinstance(st[k], int))):
+                    c[k] = st[k]
+            cfgmod.save(c)
+            capabilities.invalidate()
+            log.append('settings restored')
+        if parts['users']:
+            added, skipped = [], []
+            for u in arc.json('state/users.json') or []:
+                if not isinstance(u, dict) or not USERNAME_RE.match(str(u.get('username', ''))) \
+                        or u.get('role') not in ROLES or not str(u.get('pw_hash') or ''):
+                    continue
+                if db.q1('SELECT id FROM users WHERE username = ?', (u['username'],)):
+                    skipped.append(u['username'])
+                    continue
+                uid = db.x('INSERT INTO users(username, display_name, pw_hash, role, disabled, must_change_pw, created_at) '
+                           'VALUES (?,?,?,?,?,?,?)', (u['username'], str(u.get('display_name') or '')[:64], u['pw_hash'],
+                                                      u['role'], int(bool(u.get('disabled'))),
+                                                      int(bool(u.get('must_change_pw'))), time.time()))
+                for st_ in u.get('stations') or []:
+                    db.x('INSERT OR IGNORE INTO user_stations(user_id, station) VALUES (?,?)', (uid, str(st_)[:16]))
+                added.append(u['username'])
+            log.append(f'users added: {", ".join(added) or "none"}')
+            if skipped:
+                notes.append(f'users already here were left as they are: {", ".join(skipped)}')
+    except backup.BackupError as e:
+        raise ApiError(str(e))
+    except OSError as e:
+        raise ApiError(f'Could not write: {e}')
+    _upload_path().unlink(missing_ok=True)
+    audit('setup.restore', arc.man.get('ensemble') or '', {'parts': [k for k, v in parts.items() if v]})
+    return jsonify(ok=True, log=log, notes=notes, draft=ws().draft_info() if ws().configured else None)
 
 
 @bp.get('/api/raw')
