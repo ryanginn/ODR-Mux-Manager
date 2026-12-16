@@ -111,6 +111,20 @@ class Workspace:
             self._save_draft()
             return res
 
+    def replace_draft(self, texts: dict, user: str = '', summary: str = ''):
+        """Make `texts` the draft (a restored backup): reviewed and applied like any other change."""
+        with self.lock:
+            live = self.live()
+            Project.from_texts(self.cfg['project_root'], self.cfg['mux_path'], texts, settings=self.settings()).stations()
+            if self._draft is None:
+                self._draft = {'base': _hash_texts(live.texts()), 'fs': [], 'log': [], 'started': time.time()}
+            self._draft['texts'] = texts
+            self._draft['log'].append({'ts': time.time(), 'user': user, 'summary': summary})
+            if not self._draft['fs'] and self._is_noop(texts):
+                self._draft = None
+            self._save_draft()
+            return self._draft is not None
+
     def _is_noop(self, texts) -> bool:
         try:
             live = self.live().texts()
@@ -198,7 +212,8 @@ class Workspace:
         """{subchannel uid: (start, size)} from the running (patched) odr-dabmux, or None."""
         now = time.time()
         cached = getattr(self, '_layout_cache', None)
-        if cached and now - cached[0] < max_age:
+        # an odr-dabmux that does not answer is asked again only every 15 s (each try waits ~1 s)
+        if cached and now - cached[0] < (max_age if cached[1] is not None else max(max_age, 15.0)):
             return cached[1]
         res = None
         try:

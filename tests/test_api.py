@@ -25,7 +25,8 @@ def env(tmp_path):
                run_commands=False, check_fs=False, validate_with_dabmux=False)
     db.init(str(state / 'manager.db'))
     from odr_mux import security
-    security.setup_limiter.hits.clear()   # every test runs setup from the same 'IP'
+    security.setup_limiter.hits.clear()   # every test runs setup and logs in from the same 'IP'
+    security.login_limiter.hits.clear()
     (state / 'setup-token').write_text('tok123')
     ws = Workspace(cfg)
     app = create_app(cfg, ws, None)
@@ -137,7 +138,8 @@ def test_changing_service_ids_keeps_working(tmp_path):
                run_commands=False, check_fs=False, validate_with_dabmux=False)
     db.init(str(state / 'manager.db'))
     from odr_mux import security
-    security.setup_limiter.hits.clear()   # every test runs setup from the same 'IP'
+    security.setup_limiter.hits.clear()   # every test runs setup and logs in from the same 'IP'
+    security.login_limiter.hits.clear()
     (state / 'setup-token').write_text('tok123')
     app = create_app(cfg, Workspace(cfg), None)
     app.test_client().post('/api/setup', json={'token': 'tok123', 'username': 'admin', 'password': 'a-long-password-1'}, headers=H)
@@ -377,3 +379,120 @@ def test_announcement_start_stop_live(env):
         assert a.post('/api/announcements/news', json={'active': True, 'minutes': 999}, headers=ah).status_code == 400
     finally:
         srv.close()
+
+
+def _admin(env):
+    app, cfg, root = env
+    app.test_client().post('/api/setup', json={'token': 'tok123', 'username': 'admin', 'password': 'a-long-password-1'}, headers=H)
+    return login(app, 'admin', 'a-long-password-1')
+
+
+def test_cu_map_preview_and_save(env):
+    app, cfg, root = env
+    a, ah = _admin(env)
+    # the test mux is over-full (1073 CU): take some stations out so it fits
+    m = a.get('/api/cu-map').json
+    while m['used'] > 800:
+        last = max((s for s in m['subchannels'] if s['station']), key=lambda s: s['uid'])
+        assert a.delete(f"/api/stations/{last['station']}", headers=ah).status_code == 200
+        m = a.get('/api/cu-map').json
+    assert m['total'] == 864 and m['subchannels'] and m['used'] <= 864
+    if m['error']:
+        pytest.skip(m['error'])
+    first = min(m['subchannels'], key=lambda s: s['start'])
+    others = [s for s in m['subchannels'] if s['uid'] != first['uid']]
+    p = a.post('/api/cu-map/preview', json={'positions': {first['uid']: 'end'}}, headers=ah).json
+    new = {s['uid']: s for s in p['subchannels']}
+    assert not p['error'] and new[first['uid']]['start'] == 864 - first['cu']
+    assert first['uid'] in {x['uid'] for x in p['moves']} or first['live_start'] is None
+    # a fixed position on top of another fixed one is refused
+    clash = a.post('/api/cu-map/preview', json={'positions': {first['uid']: '0', others[0]['uid']: '0'}}, headers=ah).json
+    assert clash['error']
+    assert a.put('/api/cu-map', json={'positions': {first['uid']: '0', others[0]['uid']: '0'}}, headers=ah).status_code == 400
+    assert a.post('/api/cu-map/preview', json={'positions': {first['uid']: '900'}}, headers=ah).status_code == 400
+    r = a.put('/api/cu-map', json={'positions': {first['uid']: 'end'}}, headers=ah)
+    assert r.status_code == 200 and r.json['draft']
+    assert [s for s in r.json['subchannels'] if s['uid'] == first['uid']][0]['pinned'] == 'end'
+    # viewers can look, not change
+    a.post('/api/users', json={'username': 'viewer', 'password': 'read-only-pass-123', 'role': 'viewer', 'must_change_pw': False}, headers=ah)
+    v, vh = login(app, 'viewer', 'read-only-pass-123')
+    assert v.get('/api/cu-map').status_code == 200
+    assert v.put('/api/cu-map', json={'positions': {first['uid']: ''}}, headers=vh).status_code == 403
+
+
+def test_dashboard_is_scoped(env):
+    app, cfg, root = env
+    a, ah = _admin(env)
+    d = a.get('/api/dashboard').json
+    assert d['cu_total'] == 864 and len(d['stations']) > 1
+    assert all({'state', 'pty_name', 'announcement', 'levels'} <= set(s) for s in d['stations'])
+    a.post('/api/users', json={'username': 'rte1', 'password': 'station-pass-123', 'role': 'station',
+                               'stations': ['2501'], 'must_change_pw': False}, headers=ah)
+    s, sh = login(app, 'rte1', 'station-pass-123')
+    d = s.get('/api/dashboard').json
+    assert [x['id'] for x in d['stations']] == ['2501'] and 'cu_used' not in d
+
+
+def test_setup_backup_restores_into_the_draft(env):
+    import io
+    import zipfile
+    app, cfg, root = env
+    a, ah = _admin(env)
+    a.put('/api/stations/2501/dynpty', json={'enabled': True, 'url': 'http://127.0.0.1:9/now.json', 'path': 'type',
+                                             'rules': [{'match': 'News', 'pty': 1}]}, headers=ah)
+    r = a.get('/api/setup-backup')
+    assert r.status_code == 200 and r.headers['Content-Type'] == 'application/zip'
+    z = zipfile.ZipFile(io.BytesIO(r.data))
+    blob = b''.join(z.read(n) for n in z.namelist())
+    assert b'REDACTED_TEST_KEY' not in blob and 'state/dynpty.json' in z.namelist()
+    assert a.get('/api/setup-backup?keys=1').data.count(b'REDACTED_TEST_KEY') == 0  # (zip-compressed)
+    with_keys = zipfile.ZipFile(io.BytesIO(a.get('/api/setup-backup?keys=1').data))
+    assert any(b'REDACTED_TEST_KEY' in with_keys.read(n) for n in with_keys.namelist())
+    # the live config changes after the backup, and the PTY rule goes
+    mux = root / 'conf.mux'
+    orig = mux.read_text()
+    mux.write_text(orig.replace('RTE Radio 1', 'Changed Name', 1))
+    a.put('/api/stations/2501/dynpty', json={'enabled': False}, headers=ah)
+    info = a.post('/api/setup-backup/inspect', data=r.data, headers={**ah, 'Content-Type': 'application/zip'}).json
+    assert info['configured'] and info['dynpty'] == 1 and info['masked_keys'] >= 1
+    assert info['target']['mux'] == str(mux) and all(x['path'] for x in info['target']['sups'])
+    res = a.post('/api/setup-backup/restore', json={'parts': {'config': True, 'dynpty': True}}, headers=ah).json
+    assert res['ok'] and res['draft']['pending'], res
+    assert 'Changed Name' in mux.read_text()           # nothing on disk changes before Apply
+    t = app.config['WS'].draft().texts()
+    assert 'RTE Radio 1' in t['mux'] and 'Changed Name' not in t['mux']
+    assert any('REDACTED_TEST_KEY' in x for x in [t['mux'], *t['sups'].values()])   # key came back from this server
+    assert a.get('/api/stations/2501/dynpty').json['config']['enabled']
+    # rubbish is refused
+    bad = a.post('/api/setup-backup/inspect', data=b'not a zip', headers={**ah, 'Content-Type': 'application/zip'})
+    assert bad.status_code == 400
+
+
+def test_setup_backup_restores_on_a_new_server(env, tmp_path):
+    app, cfg, root = env
+    a, ah = _admin(env)
+    data = a.get('/api/setup-backup?users=1').data
+    # a second, empty server
+    state2 = tmp_path / 'state2'
+    state2.mkdir()
+    cfg2 = dict(cfgmod.DEFAULTS)
+    cfg2.update(_path=str(tmp_path / 'config2.json'), state_dir=str(state2), run_commands=False, check_fs=False,
+                validate_with_dabmux=False)
+    db.init(str(state2 / 'manager.db'))
+    (state2 / 'setup-token').write_text('tok123')
+    app2 = create_app(cfg2, Workspace(cfg2), None)
+    app2.test_client().post('/api/setup', json={'token': 'tok123', 'username': 'boss', 'password': 'a-long-password-2'}, headers=H)
+    b, bh = login(app2, 'boss', 'a-long-password-2')
+    info = b.post('/api/setup-backup/inspect', data=data, headers={**bh, 'Content-Type': 'application/zip'}).json
+    assert not info['configured'] and info['users'] == 1
+    dest = tmp_path / 'newdab'
+    dest.mkdir()
+    res = b.post('/api/setup-backup/restore', json={'parts': {'config': True, 'users': True}, 'root': str(dest)}, headers=bh)
+    assert res.status_code == 200, res.json
+    assert cfg2['project_root'] == str(dest) and (dest / 'conf.mux').exists()
+    assert str(root) not in (dest / 'conf.mux').read_text() + ''.join(p.read_text() for p in dest.rglob('*.conf'))
+    assert any('stream key' in n for n in res.json['notes'])
+    assert len(b.get('/api/stations').json['stations']) > 1
+    login(app2, 'admin', 'a-long-password-1')          # the old server's admin came across
+    # from now on a restore here goes into the draft
+    assert b.post('/api/setup-backup/inspect', data=data, headers={**bh, 'Content-Type': 'application/zip'}).json['configured']
