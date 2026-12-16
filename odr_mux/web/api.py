@@ -1718,7 +1718,9 @@ def dabmux_status():
         except ValueError:
             st = None
     pending = (_read(os.path.join(cfg()['state_dir'], 'update-request')) or '').strip()
+    ar = current_app.config.get('DABMUX_RESTART')
     return jsonify(status=st, pending=pending.startswith('dabmux-') and pending, running=_rc_features() if ws().configured else None,
+                   restart_after=bool(ar and ar.armed()), restart_result=ar.result() if ar else None,
                    log=(_read('/var/lib/odr-mux-manager-update/dabmux-build.log', 1 << 20) or '')[-6000:])
 
 
@@ -1733,10 +1735,16 @@ def dabmux_request():
     path = os.path.join(cfg()['state_dir'], 'update-request')
     if os.path.exists(path):
         raise ApiError('Another update or build is waiting to run.', 409)
+    ar = current_app.config.get('DABMUX_RESTART')
+    restart = action != 'status' and json_body().get('restart', True) is not False and ar is not None
+    if ar:
+        ar.disarm()
+        if restart:
+            ar.arm(action)      # before the request, so the build can't finish before the marker exists
     with open(path, 'w') as f:
         f.write('dabmux-' + action + '\n')
-    audit('dabmux.' + action)
-    return jsonify(ok=True)
+    audit('dabmux.' + action, '', {'restart_when_done': restart})
+    return jsonify(ok=True, restart_when_done=restart)
 
 
 @bp.post('/api/dabmux/restart')
