@@ -2072,8 +2072,12 @@ def dabmux_status():
             st = None
     pending = (_read(os.path.join(cfg()['state_dir'], 'update-request')) or '').strip()
     ar = current_app.config.get('DABMUX_RESTART')
+    result = ar.result() if ar else None
+    # the builder has run again since (e.g. the automatic rebuild after an update): that result is old news
+    if result and st and (st.get('updated_at') or 0) > (result.get('at') or 0):
+        result = None
     return jsonify(status=st, pending=pending.startswith('dabmux-') and pending, running=_rc_features() if ws().configured else None,
-                   restart_after=bool(ar and ar.armed()), restart_result=ar.result() if ar else None,
+                   restart_after=bool(ar and ar.armed()), restart_result=result,
                    log=(_read('/var/lib/odr-mux-manager-update/dabmux-build.log', 1 << 20) or '')[-6000:])
 
 
