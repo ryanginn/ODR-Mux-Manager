@@ -73,9 +73,10 @@ build_flags() {
         grep -q "ODR-DabMux.*${ver#v}" "$f" 2>/dev/null || continue
         line=$(sed -n 's/^  \$ \.\/configure\(.*\)$/\1/p' "$f" | head -n1)
         echo "config.log:$f"
-        # keep everything but where it installs to
-        echo "$line" | tr -d "'" | tr ' ' '\n' | grep -v -e '^--prefix' -e '^$' | tr '\n' ' '
-        echo
+        # keep everything but where it installs to, quoted as configure got it
+        # (e.g. 'CXXFLAGS=-O2 -g' stays one option)
+        python3 -c 'import shlex, sys
+print(shlex.join(a for a in shlex.split(sys.argv[1]) if a and not a.startswith("--prefix")))' "$line" 2>/dev/null || echo
         return
     done
     echo "detected"
@@ -148,8 +149,10 @@ build() { # version
         fi
     done
     json_status running "Building odr-dabmux $want (a few minutes)…"
-    # shellcheck disable=SC2086
-    { ./bootstrap.sh && ./configure $flags && make -j"$(nproc)"; } >>"$LOG" 2>&1 \
+    # $flags is shell-quoted: split it the way the shell would ("CXXFLAGS=-O2 -g" is one option)
+    local -a cfg_args=()
+    eval "cfg_args=($flags)" || fail "could not read the configure options: $flags"
+    { ./bootstrap.sh && ./configure "${cfg_args[@]}" && make -j"$(nproc)"; } >>"$LOG" 2>&1 \
         || fail "Building odr-dabmux $want failed (see $LOG). Nothing was changed."
     [ -x ./odr-dabmux ] || fail "the build made no odr-dabmux program"
     mkdir -p "$dest"
