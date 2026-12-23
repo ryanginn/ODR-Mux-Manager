@@ -347,7 +347,7 @@ class Workspace:
                         log.append(f'supervisor reload failed: {e}')
                     sup_changed = False
                 if not sup_changed:
-                    self.step('odr-dabmux loads the new config (no restart)')
+                    self.step('odr-dabmux loads the new config (no restart; a new layout is announced to receivers ~6 s ahead)')
                     rc = livectl.RemoteControl.from_project(live, self.cfg)
                     try:
                         res = livectl.wait_reconfigure(rc)

@@ -22,6 +22,14 @@ Adds one remote-control parameter to the `mux` module:
 * Subchannels that stay keep their start address (CU) in the CIF. Removing a station leaves a gap
   instead of moving everything after it; new or bigger subchannels take the lowest gap that fits.
   When nothing fits, the change is rejected and the manager restarts odr-dabmux instead.
+* When the subchannels (FIG 0/1) or the services and their components (FIG 0/2) change, the
+  reconfiguration is announced in the FIC first, as EN 300 401 clause 6.5 describes: FIG 0/0
+  carries the change flags and the occurrence change (the CIF the new configuration starts at),
+  and the next configuration's FIG 0/1 and 0/2 are sent with C/N = 1, in one FIB of every other
+  frame. odr-dabmux switches exactly at that CIF, 5.76 s later (`reconfigure_announce_ms` in the
+  general section, at most 5800; 0 switches at once without announcing). Meanwhile
+  `get mux reconfigure` says `pending`. Changes that leave both alone (labels, PTY, linking,
+  announcements...) switch at once.
 * The ensemble id, ECC, transmission mode, FIG scheduler, outputs and the general and remotecontrol
   sections still need a restart.
 * If opening a new input fails half-way, odr-dabmux exits, so supervisor starts it again with the

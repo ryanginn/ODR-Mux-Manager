@@ -1,22 +1,30 @@
-From 9c89e7b80d9f9350319e6210f400d2e8249f8dbd Mon Sep 17 00:00:00 2001
-From: ODR Mux Manager <noreply@localhost>
-Date: Mon, 14 Dec 2026 16:07:25 +0000
+From 47b5d8b52116e035c1551b748b8001d0468eb2e6 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Wed, 23 Dec 2026 00:33:50 +0000
 Subject: [PATCH] Live reconfiguration over the remote control
 
 'set mux reconfigure 1' makes the multiplexer read its configuration file
-again and switch to it between two frames, without a restart. The new
-configuration is checked like at startup first; when it is rejected
-nothing changes and 'get mux reconfigure' says why. Subchannels whose
-input (same URI, same kind of input) already exists keep it, so their
-sockets and buffers are not touched. The ensemble id, ECC, transmission
-mode and FIG scheduler still need a restart.
+again and switch to it without a restart. The new configuration is checked
+like at startup first; when it is rejected nothing changes and
+'get mux reconfigure' says why. Subchannels whose input (same URI, same
+kind of input) already exists keep it, so their sockets and buffers are
+not touched. The ensemble id, ECC, transmission mode and FIG scheduler
+still need a restart.
+
+When the subchannel or service organisation changes, the reconfiguration
+is announced in the FIC first (EN 300 401 clause 6.5): FIG 0/0 carries the
+change flags and the occurrence change (the CIF it happens at), and the
+next configuration's FIG 0/1 and 0/2 are sent with C/N = 1. The switch
+happens at that CIF, 5.76 s later by default
+(general.reconfigure_announce_ms). Other changes switch at once.
 ---
- src/ConfigParser.cpp   |  19 +++
- src/DabMultiplexer.cpp | 345 ++++++++++++++++++++++++++++++++++++++++-
- src/DabMultiplexer.h   |  12 ++
- src/MuxElements.h      |   5 +
- src/input/Zmq.cpp      |  19 ++-
- 5 files changed, 394 insertions(+), 6 deletions(-)
+ src/ConfigParser.cpp   |  19 ++
+ src/DabMultiplexer.cpp | 490 ++++++++++++++++++++++++++++++++++++++++-
+ src/DabMultiplexer.h   |  26 +++
+ src/MuxElements.h      |  11 +
+ src/fig/FIG0_0.cpp     |  10 +-
+ src/input/Zmq.cpp      |  19 +-
+ 6 files changed, 568 insertions(+), 7 deletions(-)
 
 diff --git a/src/ConfigParser.cpp b/src/ConfigParser.cpp
 index b2e285b..da99122 100644
@@ -49,7 +57,7 @@ index b2e285b..da99122 100644
      if (type == "audio") {
          protection->form = UEP;
 diff --git a/src/DabMultiplexer.cpp b/src/DabMultiplexer.cpp
-index 1d580ec..2960ce2 100644
+index 1d580ec..2787893 100644
 --- a/src/DabMultiplexer.cpp
 +++ b/src/DabMultiplexer.cpp
 @@ -25,6 +25,8 @@
@@ -190,7 +198,18 @@ index 1d580ec..2960ce2 100644
      RC_ADD_PARAMETER(fic_repetition_correction, "In highly loaded ensembles, nominal repetition rates cannot be respected. Increase this correction factor to allow longer deadlines.");
  }
  
-@@ -208,13 +325,15 @@ void DabMultiplexer::prepare(bool require_tai_clock)
+@@ -169,6 +286,10 @@ void DabMultiplexer::prepare(bool require_tai_clock)
+      * This must happen after parse_ptree() which sets ensemble->fic_scheduler
+      */
+     m_scheduler_type = ensemble->fic_scheduler;
++    // general.reconfigure_announce_ms: how long before a reconfiguration it is
++    // announced in the FIC (at most 5800 ms: the occurrence is counted in 250 CIFs)
++    m_reconfigure_announce_cifs = std::min(5800u,
++            m_config.pt.get<unsigned>("general.reconfigure_announce_ms", 5760)) / 24;
+     auto time_func = [&]() { return m_time.get_milliseconds_seconds(); };
+ 
+     switch (m_scheduler_type) {
+@@ -208,13 +329,15 @@ void DabMultiplexer::prepare(bool require_tai_clock)
          throw MuxInitException();
      }
  
@@ -210,7 +229,7 @@ index 1d580ec..2960ce2 100644
  
      const uint32_t tist_at_fct0_ms = m_config.pt.get<double>("general.tist_at_fct0", 0);
      currentFrame = m_time.init(tist_at_fct0_ms, m_config.pt.get<double>("general.tist_offset", 0.0));
-@@ -553,6 +672,8 @@ size_t DabMultiplexer::fig_carousel_write_fibs(uint8_t* buf, uint64_t current_fr
+@@ -553,6 +676,8 @@ size_t DabMultiplexer::fig_carousel_write_fibs(uint8_t* buf, uint64_t current_fr
  /*  Each call creates one ETI frame */
  void DabMultiplexer::mux_frame(std::vector<std::shared_ptr<DabOutput> >& outputs)
  {
@@ -219,7 +238,15 @@ index 1d580ec..2960ce2 100644
      unsigned char etiFrame[6144];
      unsigned short index = 0;
  
-@@ -945,7 +1066,7 @@ void DabMultiplexer::print_info()
+@@ -771,6 +896,7 @@ void DabMultiplexer::mux_frame(std::vector<std::shared_ptr<DabOutput> >& outputs
+     // Insert all FIBs using the selected scheduler
+     const bool fib3_present = (ensemble->transmission_mode == TransmissionMode_e::TM_III);
+     index += fig_carousel_write_fibs(&etiFrame[index], currentFrame, fib3_present);
++    write_next_configuration_fib(&etiFrame[index - 32]);
+ 
+     /**********************************************************************
+      ******  Input Data Reading *******************************************
+@@ -945,7 +1071,7 @@ void DabMultiplexer::print_info()
  void DabMultiplexer::set_parameter(const std::string& parameter,
                 const std::string& value)
  {
@@ -228,7 +255,7 @@ index 1d580ec..2960ce2 100644
          stringstream ss;
          ss << "Parameter '" << parameter <<
              "' of " << get_rc_name() <<
-@@ -958,6 +1079,16 @@ void DabMultiplexer::set_parameter(const std::string& parameter,
+@@ -958,6 +1084,16 @@ void DabMultiplexer::set_parameter(const std::string& parameter,
      else if (parameter == "reload_linking") {
          reload_linking();
      }
@@ -245,7 +272,7 @@ index 1d580ec..2960ce2 100644
      else if (parameter == "fic_repetition_correction") {
          try {
              if (m_fig_carousel_classic)
-@@ -977,6 +1108,16 @@ void DabMultiplexer::set_parameter(const std::string& parameter,
+@@ -977,6 +1113,16 @@ void DabMultiplexer::set_parameter(const std::string& parameter,
      }
  }
  
@@ -262,7 +289,7 @@ index 1d580ec..2960ce2 100644
  /* Getting a parameter always returns a string. */
  const std::string DabMultiplexer::get_parameter(const std::string& parameter) const
  {
-@@ -992,6 +1133,14 @@ const std::string DabMultiplexer::get_parameter(const std::string& parameter) co
+@@ -992,6 +1138,14 @@ const std::string DabMultiplexer::get_parameter(const std::string& parameter) co
              "' is not write-only in controllable " << get_rc_name();
          throw ParameterError(ss.str());
      }
@@ -277,7 +304,7 @@ index 1d580ec..2960ce2 100644
      else if (parameter == "fic_repetition_correction") {
          if (m_fig_carousel_classic) {
              ss << m_fig_carousel_classic->get_rate_correction();
-@@ -1025,3 +1174,189 @@ const json::map_t DabMultiplexer::get_all_values() const
+@@ -1025,3 +1179,329 @@ const json::map_t DabMultiplexer::get_all_values() const
      return map;
  }
  
@@ -294,12 +321,53 @@ index 1d580ec..2960ce2 100644
 + * ones are closed with the old ensemble. The ensemble id, ECC, transmission
 + * mode and FIG scheduler cannot change this way.
 + * ------------------------------------------------------------------------ */
++// What FIG 0/1 says about the subchannels, and what FIG 0/2 says about the
++// services: when one of them changes, receivers have to be told in advance.
++static std::string subchannel_organisation(const dabEnsemble& e)
++{
++    std::stringstream ss;
++    for (const auto& sub : e.subchannels) {
++        const auto& p = sub->protection;
++        ss << (int)sub->id << ":" << sub->startAddress << ":" << sub->getSizeCu() << ":" <<
++            (int)p.form << ":" << (int)p.level << ":" <<
++            (p.form == UEP ? (int)p.uep.tableIndex : (int)p.eep.profile) << " ";
++    }
++    return ss.str();
++}
++
++static std::string service_organisation(const dabEnsemble& e)
++{
++    std::stringstream ss;
++    for (const auto& svc : e.services) {
++        ss << svc->id << "[";
++        for (const auto& c : e.components) {
++            if (c->serviceId == svc->id) {
++                ss << (int)c->subchId << ":" << (int)c->type << ":" << (int)c->SCIdS << ":" <<
++                    c->packet.id << ":" << c->packet.address << " ";
++            }
++        }
++        ss << "]";
++    }
++    return ss.str();
++}
++
 +void DabMultiplexer::apply_pending_reconfiguration()
 +{
-+    if (not m_reconfigure_requested.exchange(false)) {
-+        return;
++    if (m_reconfigure_requested.exchange(false)) {
++        prepare_reconfiguration();
 +    }
++    if (m_next_ensemble and currentFrame >= m_switch_frame) {
++        switch_configuration();
++    }
++}
 +
++/* Read and check the new config, then announce it in the FIC (EN 300 401
++ * clause 6.5): FIG 0/0 carries the change flags and the CIF count at which
++ * the new configuration starts, and the new FIG 0/1 and 0/2 are sent with
++ * C/N = 1 ("next") until then. The switch itself happens in
++ * switch_configuration(), at that CIF. */
++void DabMultiplexer::prepare_reconfiguration()
++{
 +    auto set_status = [&](const std::string& s) {
 +        std::lock_guard<std::mutex> lock(m_reconfigure_mutex);
 +        m_reconfigure_status = s;
@@ -307,16 +375,16 @@ index 1d580ec..2960ce2 100644
 +
 +    auto old_ensemble = ensemble;
 +    std::shared_ptr<dabEnsemble> new_ensemble;
-+    DabMultiplexerConfig new_conf;
++    auto new_conf = std::make_shared<DabMultiplexerConfig>();
 +
 +    // 1. parse and check, without touching what is on air
 +    try {
-+        new_conf.read(m_config.config_file());
-+        if (not new_conf.valid()) {
++        new_conf->read(m_config.config_file());
++        if (not new_conf->valid()) {
 +            throw std::runtime_error("cannot read " + m_config.config_file());
 +        }
 +        new_ensemble = std::make_shared<dabEnsemble>();
-+        parse_ptree(new_conf.pt, new_ensemble);
++        parse_ptree(new_conf->pt, new_ensemble);
 +
 +        if (new_ensemble->id != old_ensemble->id or
 +                new_ensemble->ecc != old_ensemble->ecc or
@@ -341,6 +409,7 @@ index 1d580ec..2960ce2 100644
 +            fix_protection(*sub);
 +        }
 +        place_subchannels(ensemble->subchannels, &old_ensemble->subchannels);
++        ensemble = old_ensemble;
 +    }
 +    catch (const std::exception& e) {
 +        ensemble = old_ensemble;
@@ -354,6 +423,104 @@ index 1d580ec..2960ce2 100644
 +        set_status("rejected: invalid configuration");
 +        return;
 +    }
++
++    // a second request before the first one went on air replaces it
++    const int change =
++        (subchannel_organisation(*new_ensemble) != subchannel_organisation(*ensemble) ? 1 : 0) |
++        (service_organisation(*new_ensemble) != service_organisation(*ensemble) ? 2 : 0);
++
++    m_next_ensemble = new_ensemble;
++    m_next_conf = new_conf;
++    m_next_fig0_1.reset();
++    m_next_fig0_2.reset();
++    m_next_rti.reset();
++
++    if (change == 0 or m_reconfigure_announce_cifs == 0) {
++        // only labels, PTY, announcements...: nothing a receiver must prepare for
++        ensemble->change_flags = 0;
++        m_switch_frame = currentFrame;
++        return;
++    }
++
++    // At most 250 CIFs (6 s) ahead, since the occurrence is given as the lower
++    // part of the CIF count; at the start of a transmission frame.
++    m_switch_frame = currentFrame + m_reconfigure_announce_cifs;
++    m_switch_frame += (4 - m_switch_frame % 4) % 4;
++    ensemble->change_flags = change;
++    ensemble->occurrence_change = m_switch_frame % 250;
++
++    auto time_func = [&]() { return m_time.get_milliseconds_seconds(); };
++    m_next_rti = std::make_unique<FIC::FIGRuntimeInformation>(m_next_ensemble, time_func);
++    if (change & 1) {
++        m_next_fig0_1 = std::make_unique<FIC::FIG0_1>(m_next_rti.get());
++    }
++    if (change & 2) {
++        m_next_fig0_2 = std::make_unique<FIC::FIG0_2>(m_next_rti.get());
++    }
++    etiLog.level(info) << "Reconfiguration announced in the FIC (" <<
++        ((change & 1) ? "subchannels" : "") << (change == 3 ? " and " : "") <<
++        ((change & 2) ? "services" : "") << "), switching at CIF " <<
++        (m_switch_frame % 5000) << " in " << (m_switch_frame - currentFrame) * 24 << " ms";
++}
++
++/* In the frames before a reconfiguration, every other frame's last FIB carries
++ * FIG 0/0 with the change flags and the next configuration's FIG 0/1 and 0/2
++ * (C/N = 1). The carousel sends the current configuration in the other FIBs. */
++void DabMultiplexer::write_next_configuration_fib(uint8_t *fib)
++{
++    if (not m_next_rti or currentFrame % 2) {
++        return;
++    }
++    m_next_rti->currentFrame = currentFrame;
++    memset(fib, 0, 30);
++    size_t n = 0;
++
++    // FIG 0/0 of the configuration on air: the change flags and occurrence
++    {
++        FIC::FIGRuntimeInformation now_rti(ensemble, m_next_rti->getTimeFunc);
++        now_rti.currentFrame = currentFrame;
++        FIC::FIG0_0 now_fig0_0(&now_rti);
++        n += now_fig0_0.fill(fib, 30).num_bytes_written;
++    }
++
++    // then the next FIG 0/1 and 0/2, marked C/N = 1, as much as fits
++    for (auto fig : {static_cast<FIC::IFIG*>(m_next_fig0_1.get()), static_cast<FIC::IFIG*>(m_next_fig0_2.get())}) {
++        if (not fig or n >= 30) {
++            continue;
++        }
++        const size_t written = fig->fill(fib + n, 30 - n).num_bytes_written;
++        // FIG type 0 header: type(3) length(5), then C/N OE P/D extension(5)
++        for (size_t i = n; i + 1 < n + written; ) {
++            const uint8_t len = fib[i] & 0x1F;
++            fib[i + 1] |= 0x80;
++            i += 1 + len;
++        }
++        n += written;
++    }
++    if (n < 30) {
++        fib[n] = 0xff;
++    }
++    uint16_t crc = crc16(0xffff, fib, 30) ^ 0xffff;
++    fib[30] = (crc >> 8) & 0xFF;
++    fib[31] = crc & 0xFF;
++}
++
++void DabMultiplexer::switch_configuration()
++{
++    auto set_status = [&](const std::string& s) {
++        std::lock_guard<std::mutex> lock(m_reconfigure_mutex);
++        m_reconfigure_status = s;
++    };
++
++    auto old_ensemble = ensemble;
++    ensemble = m_next_ensemble;
++    m_next_ensemble.reset();
++    auto new_conf_p = m_next_conf;
++    m_next_conf.reset();
++    const auto& new_conf = *new_conf_p;
++    m_next_fig0_1.reset();
++    m_next_fig0_2.reset();
++    m_next_rti.reset();
 +
 +    // 2. switch: reuse inputs that did not change, open the others
 +    try {
@@ -468,10 +635,19 @@ index 1d580ec..2960ce2 100644
 +    printEnsemble(ensemble);
 +}
 diff --git a/src/DabMultiplexer.h b/src/DabMultiplexer.h
-index 63e7edf..3ee6e14 100644
+index 63e7edf..db4dbb8 100644
 --- a/src/DabMultiplexer.h
 +++ b/src/DabMultiplexer.h
-@@ -43,6 +43,8 @@
+@@ -34,6 +34,8 @@
+ #include "fig/FIGCarousel.h"
+ #include "fig/FIGCarouselPriority.h"
+ #include "fig/FIGSchedulerType.h"
++#include "fig/FIG0_1.h"
++#include "fig/FIG0_2.h"
+ #include "MuxElements.h"
+ #include "RemoteControl.h"
+ #include "ClockTAI.h"
+@@ -43,6 +45,8 @@
  #include <string>
  #include <memory>
  #include <boost/property_tree/ptree.hpp>
@@ -480,13 +656,25 @@ index 63e7edf..3ee6e14 100644
  
  constexpr uint32_t ETI_FSYNC1 = 0x49C5F8;
  
-@@ -117,6 +119,16 @@ class DabMultiplexer : public RemoteControllable {
+@@ -117,6 +121,28 @@ class DabMultiplexer : public RemoteControllable {
  
          void reload_linking();
  
 +        /* Live reconfiguration: "set mux reconfigure 1" asks the mux thread to load the
 +         * config file again and switch to it between two frames. */
 +        void apply_pending_reconfiguration();
++        void prepare_reconfiguration();
++        void switch_configuration();
++        void write_next_configuration_fib(uint8_t *fib);
++        // the configuration announced in the FIC, and the frame (CIF) it starts at
++        std::shared_ptr<dabEnsemble> m_next_ensemble;
++        std::shared_ptr<DabMultiplexerConfig> m_next_conf;
++        uint64_t m_switch_frame = 0;
++        std::unique_ptr<FIC::FIGRuntimeInformation> m_next_rti;
++        std::unique_ptr<FIC::FIG0_1> m_next_fig0_1;
++        std::unique_ptr<FIC::FIG0_2> m_next_fig0_2;
++        // how far ahead it is announced, in CIFs of 24 ms (0: no announcement)
++        unsigned m_reconfigure_announce_cifs = 240;
 +        std::atomic<bool> m_reconfigure_requested = false;
 +        mutable std::mutex m_reconfigure_mutex;
 +        std::string m_reconfigure_status = "none";
@@ -498,10 +686,23 @@ index 63e7edf..3ee6e14 100644
  
          MuxTime m_time;
 diff --git a/src/MuxElements.h b/src/MuxElements.h
-index 12d2848..d6cb20f 100644
+index 12d2848..3a0192a 100644
 --- a/src/MuxElements.h
 +++ b/src/MuxElements.h
-@@ -502,6 +502,11 @@ public:
+@@ -403,6 +403,12 @@ class dabEnsemble : public RemoteControllable {
+         // set to true if one announcement group with cluster ID 0xFF is available in multiplex file
+         bool alarm_flag = 0;
+ 
++        // FIG 0/0 change flags (1: subchannel organisation, 2: service
++        // organisation) and the lower part of the CIF count at which the
++        // announced new configuration starts (EN 300 401 clause 6.5)
++        uint8_t change_flags = 0;
++        uint8_t occurrence_change = 0;
++
+         vec_sp_service services;
+         vec_sp_component components;
+         vec_sp_subchannel subchannels;
+@@ -502,6 +508,11 @@ public:
      uint16_t startAddress = 0;
      uint16_t bitrate = 0;
      struct dabProtection protection;
@@ -513,6 +714,33 @@ index 12d2848..d6cb20f 100644
  };
  
  /* For FIG 0/13 (EN 300 401 Clause 6.3.6) */
+diff --git a/src/fig/FIG0_0.cpp b/src/fig/FIG0_0.cpp
+index a793b98..4827198 100644
+--- a/src/fig/FIG0_0.cpp
++++ b/src/fig/FIG0_0.cpp
+@@ -66,13 +66,21 @@ FillStatus FIG0_0::fill(uint8_t *buf, size_t max_size)
+     fig0_0->Extension = 0;
+ 
+     fig0_0->EId = htons(m_rti->ensemble->id);
+-    fig0_0->Change = 0;
++    fig0_0->Change = m_rti->ensemble->change_flags & 0x03;
+     fig0_0->Al = m_rti->ensemble->alarm_flag;
+     fig0_0->CIFcnt_hight = (m_rti->currentFrame / 250) % 20;
+     fig0_0->CIFcnt_low = (m_rti->currentFrame % 250);
+ 
+     fs.complete_fig_transmitted = true;
+     fs.num_bytes_written = 6;
++
++    // a reconfiguration is announced: add the occurrence change, the lower
++    // part of the CIF count at which it happens (EN 300 401 clause 6.4)
++    if (fig0_0->Change != 0 and max_size >= 7) {
++        fig0_0->Length = 6;
++        buf[6] = m_rti->ensemble->occurrence_change;
++        fs.num_bytes_written = 7;
++    }
+     return fs;
+ }
+ 
 diff --git a/src/input/Zmq.cpp b/src/input/Zmq.cpp
 index 2997c53..7cb72eb 100644
 --- a/src/input/Zmq.cpp
