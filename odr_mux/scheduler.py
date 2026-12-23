@@ -1,6 +1,8 @@
 """Scheduled changes: timed renames, PTY, source switches, stations on/off air and regional splits.
 
-An event has a start time (once on a date, or weekly on some days) and an optional end time. At
+An event has a start time (once on a date, or weekly on some days) and an optional end time; a
+weekly event can have several such slots (e.g. 18:00-20:00 on weekdays, plus 12:00-14:00 and a
+longer 18:00-22:00 on Fridays), each with its own days, start and end. At
 the start its actions are applied on their own - an unapplied draft is left alone - and, when an
 end time is set, what they changed is written down and put back at the end. With a patched
 odr-dabmux everything here goes on air without restarting the multiplexer; on a stock one, labels
@@ -74,6 +76,59 @@ def _action(a: dict, i: int) -> dict:
     return out
 
 
+def _times(start: str, end: str, where: str):
+    if not _HHMM.match(start):
+        raise ScheduleError(f'{where}Start time must be HH:MM.')
+    if end and not _HHMM.match(end):
+        raise ScheduleError(f'{where}End time must be HH:MM (or empty).')
+    if end == start:
+        raise ScheduleError(f'{where}The end time is the same as the start time.')
+
+
+def _slot(x, i: int, n: int) -> dict:
+    if not isinstance(x, dict):
+        raise ScheduleError(f'Time slot {i} is not valid.')
+    where = f'Time slot {i}: ' if n > 1 else ''
+    start = str(x.get('start') or '').strip()
+    end = str(x.get('end') or '').strip()
+    _times(start, end, where)
+    days = sorted({d for d in (parse_int(v) for v in x.get('days') or []) if d is not None and 0 <= d <= 6})
+    if not days:
+        raise ScheduleError(f'{where}Choose at least one day.')
+    return {'days': days, 'start': start, 'end': end}
+
+
+def _mins(hhmm: str) -> int:
+    h, m = map(int, hhmm.split(':'))
+    return h * 60 + m
+
+
+def _check_overlap(slots: List[dict]):
+    """Two slots of one event may not run at the same time (one revert at a time)."""
+    week = 7 * 1440
+    spans = []
+    for i, x in enumerate(slots):
+        for d in x['days']:
+            a = d * 1440 + _mins(x['start'])
+            b = d * 1440 + (_mins(x['end']) if x['end'] else _mins(x['start']) + 1)
+            if b <= a:
+                b += 1440                     # ends after midnight
+            spans.append((a, b, i))
+    names = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
+    for j, (a, b, i) in enumerate(spans):
+        for (c, e, k) in spans[j + 1:]:
+            for shift in (0, week, -week):
+                if a < e + shift and c + shift < b:
+                    raise ScheduleError(f'Time slots {min(i, k) + 1} and {max(i, k) + 1} overlap on '
+                                        f'{names[(a // 1440) % 7]}: give each one its own time.')
+
+
+def slots_of(ev: dict) -> List[dict]:
+    if ev['repeat'] == 'once':
+        return [{'start': ev['start'], 'end': ev.get('end') or ''}]
+    return ev.get('slots') or [{'days': ev['days'], 'start': ev['start'], 'end': ev.get('end') or ''}]
+
+
 def validate(ev: dict) -> dict:
     name = str(ev.get('name') or '').strip()[:80]
     if not name:
@@ -83,12 +138,8 @@ def validate(ev: dict) -> dict:
         raise ScheduleError('Repeat must be once or weekly.')
     start = str(ev.get('start') or '').strip()
     end = str(ev.get('end') or '').strip()
-    if not _HHMM.match(start):
-        raise ScheduleError('Start time must be HH:MM.')
-    if end and not _HHMM.match(end):
-        raise ScheduleError('End time must be HH:MM (or empty).')
-    if end == start:
-        raise ScheduleError('The end time is the same as the start time.')
+    if repeat == 'once' or not ev.get('slots'):
+        _times(start, end, '')
     out = {'name': name, 'enabled': bool(ev.get('enabled', True)), 'repeat': repeat, 'start': start, 'end': end}
     if repeat == 'once':
         date = str(ev.get('date') or '').strip()
@@ -100,10 +151,16 @@ def validate(ev: dict) -> dict:
             raise ScheduleError('Choose a valid date.')
         out['date'] = date
     else:
-        days = sorted({d for d in (parse_int(x) for x in ev.get('days') or []) if d is not None and 0 <= d <= 6})
-        if not days:
-            raise ScheduleError('Choose at least one day.')
-        out['days'] = days
+        slots = ev.get('slots')
+        if not slots:
+            slots = [{'days': ev.get('days'), 'start': start, 'end': end}]
+        if not isinstance(slots, list) or len(slots) > 21:
+            raise ScheduleError('At most 21 time slots per event.')
+        out['slots'] = [_slot(x, i + 1, len(slots)) for i, x in enumerate(slots)]
+        _check_overlap(out['slots'])
+        # the first slot is also kept in the old fields (lists, older code)
+        out.update(days=sorted({d for x in out['slots'] for d in x['days']}), start=out['slots'][0]['start'],
+                   end=out['slots'][0]['end'])
     acts = ev.get('actions') or []
     if not acts:
         raise ScheduleError('Add at least one action.')
@@ -125,37 +182,44 @@ def _at(day: datetime, hhmm: str) -> datetime:
     return day.replace(hour=h, minute=m, second=0, microsecond=0)
 
 
+def _starts(ev: dict, now: datetime, days):
+    """(start, slot) for every slot start on the days `days` from now."""
+    if ev['repeat'] == 'once':
+        x = slots_of(ev)[0]
+        yield _at(datetime.strptime(ev['date'], '%Y-%m-%d'), x['start']), x
+        return
+    for off in days:
+        day = now + timedelta(days=off)
+        for x in slots_of(ev):
+            if day.weekday() in x['days']:
+                yield _at(day, x['start']), x
+
+
 def occurrence(ev: dict, now: datetime) -> Optional[datetime]:
     """The latest start at or before now."""
-    if ev['repeat'] == 'once':
-        s = _at(datetime.strptime(ev['date'], '%Y-%m-%d'), ev['start'])
-        return s if s <= now else None
-    for back in range(0, 8):
-        day = now - timedelta(days=back)
-        if day.weekday() in ev['days']:
-            s = _at(day, ev['start'])
-            if s <= now:
-                return s
-    return None
+    past = [s for s, _ in _starts(ev, now, range(-7, 1)) if s <= now]
+    return max(past) if past else None
 
 
 def next_start(ev: dict, now: datetime) -> Optional[datetime]:
-    if ev['repeat'] == 'once':
-        s = _at(datetime.strptime(ev['date'], '%Y-%m-%d'), ev['start'])
-        return s if s > now else None
-    for fwd in range(0, 8):
-        day = now + timedelta(days=fwd)
-        if day.weekday() in ev['days']:
-            s = _at(day, ev['start'])
-            if s > now:
-                return s
-    return None
+    nxt = [s for s, _ in _starts(ev, now, range(0, 8)) if s > now]
+    return min(nxt) if nxt else None
+
+
+def _slot_at(ev: dict, start: datetime) -> dict:
+    """The slot a start belongs to; for a start by hand ("Run now"), the slot whose start was last."""
+    for s, x in _starts(ev, start, (0,)):
+        if s == start.replace(second=0, microsecond=0):
+            return x
+    last = [(s, x) for s, x in _starts(ev, start, range(-7, 1)) if s <= start]
+    return max(last, key=lambda t: t[0])[1] if last else slots_of(ev)[0]
 
 
 def end_of(ev: dict, start: datetime) -> Optional[datetime]:
-    if not ev.get('end'):
+    end = _slot_at(ev, start).get('end')
+    if not end:
         return None
-    e = _at(start, ev['end'])
+    e = _at(start, end)
     return e if e > start else e + timedelta(days=1)
 
 
@@ -335,8 +399,8 @@ class Scheduler:
                     d['events'][i] = ev
                     st = d['state'].get(eid) or {}
                     # a changed start time may run again today; one already started keeps its end
-                    if (e.get('start'), e.get('end'), e.get('date'), e.get('days')) != \
-                            (ev['start'], ev.get('end'), ev.get('date'), ev.get('days')):
+                    if (e.get('start'), e.get('end'), e.get('date'), e.get('days'), e.get('slots')) != \
+                            (ev['start'], ev.get('end'), ev.get('date'), ev.get('days'), ev.get('slots')):
                         st.pop('last_occ', None)
                         st = self._skip_past(ev, st)
                     d['state'][eid] = st
@@ -382,8 +446,9 @@ class Scheduler:
             st = d['state'].get(eid) or {}
             if st.get('active'):
                 return {'ok': False, 'message': 'This event is already running.'}
+            has_end = end_of(ev, occ or now) is not None
             try:
-                revert = snapshot(self.ws.live(), ev['actions']) if ev.get('end') else []
+                revert = snapshot(self.ws.live(), ev['actions']) if has_end else []
             except Exception:
                 revert = []
             res = self._apply(ev['actions'], f'schedule: {ev["name"]}', user)
@@ -391,7 +456,7 @@ class Scheduler:
             st = d['state'].get(eid) or {}
             if res['written']:
                 occ = occ or now
-                end = end_of(ev, occ) if ev.get('end') else None
+                end = end_of(ev, occ) if has_end else None
                 if end and end <= now:
                     end = end_of(ev, now)
                 st.update(last_occ=occ.timestamp(), last_start=time.time(), attempts=0)

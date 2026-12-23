@@ -1411,3 +1411,60 @@ def test_dabmux_restarts_after_ui_build(tmp_path):
     # a marker that never gets an answer is dropped after a few hours
     ar.arm('build')
     assert ar.tick(now=_t.time() + 4 * 3600) == 'expired' and ar.armed() is None
+
+
+def test_schedule_slots_per_day():
+    from datetime import datetime
+    from odr_mux import scheduler as sm
+    # weekdays 18-20, but Fridays 12-14 as well, and 18-22 instead of 18-20
+    ev = sm.validate({'name': 'Opt-out', 'repeat': 'weekly', 'actions': [{'type': 'own', 'station': '2501'}],
+                      'slots': [{'days': [0, 1, 2, 3], 'start': '18:00', 'end': '20:00'},
+                                {'days': [4], 'start': '12:00', 'end': '14:00'},
+                                {'days': [4], 'start': '18:00', 'end': '22:00'}]})
+    assert ev['days'] == [0, 1, 2, 3, 4] and len(ev['slots']) == 3
+    fri = datetime(2026, 12, 18)            # a Friday
+    assert sm.next_start(ev, fri.replace(hour=9)) == fri.replace(hour=12)
+    assert sm.end_of(ev, fri.replace(hour=12)) == fri.replace(hour=14)
+    assert sm.next_start(ev, fri.replace(hour=13)) == fri.replace(hour=18)
+    assert sm.end_of(ev, fri.replace(hour=18)) == fri.replace(hour=22)
+    assert sm.occurrence(ev, fri.replace(hour=19)) == fri.replace(hour=18)
+    thu = datetime(2026, 12, 17)
+    assert sm.end_of(ev, thu.replace(hour=18)) == thu.replace(hour=20)
+    assert sm.next_start(ev, thu.replace(hour=21)) == fri.replace(hour=12)
+    # "Run now" between slots ends with the slot that started last
+    assert sm.end_of(ev, fri.replace(hour=12, minute=30, second=7)) == fri.replace(hour=14)
+    # slots that run at the same time are refused, also across midnight
+    with pytest.raises(sm.ScheduleError, match='overlap'):
+        sm.validate({**ev, 'slots': [{'days': [4], 'start': '18:00', 'end': '22:00'},
+                                     {'days': [4], 'start': '21:00', 'end': '23:00'}]})
+    with pytest.raises(sm.ScheduleError, match='overlap'):
+        sm.validate({**ev, 'slots': [{'days': [6], 'start': '23:00', 'end': '02:00'},
+                                     {'days': [0], 'start': '01:00', 'end': '03:00'}]})
+    with pytest.raises(sm.ScheduleError, match='Time slot 2'):
+        sm.validate({**ev, 'slots': [{'days': [0], 'start': '18:00', 'end': '20:00'}, {'days': [], 'start': '10:00'}]})
+    # an event saved before slots existed works as one slot
+    old = {'name': 'x', 'repeat': 'weekly', 'days': [0, 4], 'start': '18:00', 'end': '20:00', 'actions': []}
+    assert sm.next_start(old, thu.replace(hour=21)) == fri.replace(hour=18)
+    assert sm.end_of(old, fri.replace(hour=18)) == fri.replace(hour=20)
+
+
+def test_scheduler_runs_each_slot(tmp_path):
+    from datetime import datetime
+    from odr_mux import scheduler as sm
+    rc = _FakeRC()
+    try:
+        ws, root = _live_ws(tmp_path, rc.port)
+        a = [s for s in ws.live().stations() if s['kind'] != 'data'][0]
+        sch = sm.Scheduler(ws, ws.cfg)
+        sch.create({'name': 'Friday', 'repeat': 'weekly', 'actions': [{'type': 'label', 'station': a['id'], 'label': 'Opt Out'}],
+                    'slots': [{'days': [0, 1, 2, 3], 'start': '18:00', 'end': '20:00'},
+                              {'days': [4], 'start': '12:00', 'end': '14:00'},
+                              {'days': [4], 'start': '18:00', 'end': '22:00'}]}, now=datetime(2026, 12, 18, 9, 0))
+        label = lambda: ws.live().station(a['id'])['label']
+        for t, want in (((12, 0, 20), 'Opt Out'), ((14, 0, 5), a['label']), ((17, 0), a['label']),
+                        ((18, 0, 10), 'Opt Out'), ((20, 30), 'Opt Out'), ((22, 0, 5), a['label'])):
+            sch.tick(datetime(2026, 12, 18, *t))
+            assert label() == want, (t, sch.overview()['history'][:1])
+        assert [h['phase'] for h in reversed(sch.overview()['history'])] == ['start', 'end', 'start', 'end']
+    finally:
+        rc.close()

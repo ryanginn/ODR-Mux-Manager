@@ -1976,12 +1976,15 @@ const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const ACTION_KINDS = [["label", "Rename"], ["pty", "Set PTY"], ["source", "Switch source"], ["bitrate", "Change bitrate"],
   ["onair", "Put on air"], ["offair", "Take off air"], ["own", "Own audio (regional opt-out)"], ["share", "Carry another station's audio"]];
 
+function daysText(d) {
+  d = d || [];
+  return d.length === 7 ? "Every day" : d.join() === "0,1,2,3,4" ? "Weekdays" : d.join() === "5,6" ? "Weekends" : d.map((x) => DAYS[x]).join(", ");
+}
 function whenText(e) {
-  const span = e.end ? `${e.start}–${e.end}` : `at ${e.start}`;
-  if (e.repeat === "once") return `${e.date} ${span}`;
-  const d = e.days || [];
-  const days = d.length === 7 ? "Every day" : d.join() === "0,1,2,3,4" ? "Weekdays" : d.join() === "5,6" ? "Weekends" : d.map((x) => DAYS[x]).join(", ");
-  return `${days} ${span}`;
+  const span = (x) => (x.end ? `${x.start}–${x.end}` : `at ${x.start}`);
+  if (e.repeat === "once") return `${e.date} ${span(e)}`;
+  const slots = e.slots && e.slots.length ? e.slots : [e];
+  return h("div", null, slots.map((x) => h("div", null, `${daysText(x.days)} ${span(x)}`)));
 }
 
 async function pageSchedule(root) {
@@ -2045,17 +2048,34 @@ function scheduleEditor(d, ev, preset) {
   const name = inp(e.name, { maxlength: 80, placeholder: "Breakfast opt-out" });
   let repeat = e.repeat || "once";
   const date = inp(e.date || today, { type: "date" });
-  const dayBoxes = DAYS.map((l, i) => toggle(l, (e.days || []).includes(i)));
   const start = inp(e.start, { type: "time" });
   const end = inp(e.end || "", { type: "time" });
+  // weekly: one or more time slots, each with its own days, start and end
+  const slotList = h("div", { class: "stack tight" });
+  const addSlot = (x = {}) => {
+    const boxes = DAYS.map((l, i) => toggle(l, (x.days || []).includes(i)));
+    const s0 = inp(x.start || "", { type: "time", "aria-label": "Start" });
+    const e0 = inp(x.end || "", { type: "time", "aria-label": "End" });
+    const row = h("div", { class: "card card-pad stack tight sched-slot" },
+      h("div", { class: "row wrap tight" }, boxes.map((b) => b.el)),
+      h("div", { class: "row wrap tight" }, h("span", { class: "small muted" }, "from"), s0, h("span", { class: "small muted" }, "to"), e0,
+        h("span", { class: "spacer" }), btn("Remove", { cls: "ghost sm", icon: "trash", onclick: () => { if (slotList.children.length > 1) row.remove(); } })));
+    row._get = () => ({ days: boxes.map((b, i) => (b.box.checked ? i : null)).filter((v) => v !== null), start: s0.value, end: e0.value });
+    slotList.appendChild(row);
+  };
+  (e.slots && e.slots.length ? e.slots : [{ days: e.days, start: e.start, end: e.end }]).forEach(addSlot);
   const enabled = toggle("Enabled", e.enabled !== false);
   const seg = h("div", { class: "segmented" });
   const dateField = field("Date", date);
-  const daysField = h("div", { class: "field" }, h("label", null, "Days"), h("div", { class: "row wrap" }, dayBoxes.map((b) => b.el)));
+  const timesField = h("div", { class: "grid-2" }, field("Start", start), field("End (optional)", end, { hint: "With an end time, everything is put back as it was. Empty: the change stays." }));
+  const daysField = h("div", { class: "field" }, h("label", null, "Times"), slotList,
+    h("div", { class: "row" }, btn("Add time slot", { cls: "ghost sm", icon: "plus", onclick: () => addSlot({ days: [4] }) })),
+    h("div", { class: "hint" }, "Each slot has its own days and times: e.g. weekdays 18:00–20:00, and on Fridays 12:00–14:00 plus 18:00–22:00. With an end time, everything is put back at the end. Slots may not overlap."));
   const drawRepeat = () => {
     clear(seg);
     [["once", "Once"], ["weekly", "Weekly"]].forEach(([k, l]) => seg.appendChild(h("button", { class: repeat === k ? "on" : "", onclick: () => { repeat = k; drawRepeat(); } }, l)));
-    dateField.classList.toggle("hidden", repeat !== "once"); daysField.classList.toggle("hidden", repeat !== "weekly");
+    dateField.classList.toggle("hidden", repeat !== "once"); timesField.classList.toggle("hidden", repeat !== "once");
+    daysField.classList.toggle("hidden", repeat !== "weekly");
   };
   const actions = h("div", { class: "stack" });
   const addAction = (a = {}) => {
@@ -2114,15 +2134,15 @@ function scheduleEditor(d, ev, preset) {
       "Set it up once as its own station (Add station, with its own SId and feed), then on its page choose Share audio and pick the main station. ",
       "This event gives it its own audio at the start and shares again at the end; lower the main station's bitrate in the same event if the multiplex needs the room.")) : null,
     h("div", { class: "grid-2" }, field("Name", name), h("div", { class: "field" }, h("label", null, "Repeat"), seg)),
-    dateField, daysField,
-    h("div", { class: "grid-2" }, field("Start", start), field("End (optional)", end, { hint: "With an end time, everything is put back as it was. Empty: the change stays." })),
+    dateField, timesField, daysField,
     enabled.el,
     h("h3", null, "Actions"), actions,
     h("div", null, btn("Add action", { cls: "ghost sm", icon: "plus", onclick: () => addAction({ type: "label", station: (st[0] || {}).id }) })));
   const m = modal({ title: ev ? `Edit "${ev.name}"` : preset === "split" ? "New regional opt-out" : "New scheduled event", body, wide: true,
     foot: [btn("Cancel", { onclick: () => m.close() }), btn(ev ? "Save" : "Create", { cls: "primary", onclick: async () => {
-      const payload = { name: name.value, repeat, date: date.value, days: dayBoxes.map((b, i) => (b.box.checked ? i : null)).filter((x) => x !== null),
-        start: start.value, end: end.value, enabled: enabled.box.checked, actions: [...actions.children].map((r) => r._get()) };
+      const payload = { name: name.value, repeat, date: date.value, enabled: enabled.box.checked, actions: [...actions.children].map((r) => r._get()) };
+      if (repeat === "weekly") payload.slots = [...slotList.children].map((r) => r._get());
+      else Object.assign(payload, { start: start.value, end: end.value });
       try {
         await api(ev ? "PUT" : "POST", ev ? `/api/schedule/${ev.id}` : "/api/schedule", payload);
         m.close(); toast("Saved.", "ok"); route();
