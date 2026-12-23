@@ -38,7 +38,9 @@ it imports what is there, without changing anything until you click **Apply**.
     service stays on air with its own name and SId but points at the main station's subchannel;
     its own subchannel and encoders wait ready and its CU are freed
   - **Own audio** gives it its own subchannel back; a **Regional opt-out** on the Schedule page
-    does that for a window every day (e.g. 18:00-20:00) and shares again at the end
+    does that for a window (e.g. 18:00-20:00) and shares again at the end. A weekly event can have
+    several time slots, each with its own days, start and end: e.g. weekdays 18:00-20:00, and on
+    Fridays 12:00-14:00 plus a longer 18:00-22:00
   - with the patched odr-dabmux both directions go on air live, without a restart
 - **Local ↔ external feed**:
   - stations fed by EDI/ZMQ from another machine get no encoders

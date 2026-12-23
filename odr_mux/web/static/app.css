@@ -662,3 +662,7 @@ button.dash-pill { cursor: pointer; }
   .cum-label { display: none; }
   .cum-track { height: 40px; }
 }
+
+/* ---------- schedule: time slots ---------- */
+.sched-slot input[type=time] { width: 8.5em; flex: none; }
+.sched-slot .check { margin-right: 4px; }

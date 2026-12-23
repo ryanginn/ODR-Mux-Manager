@@ -514,3 +514,19 @@ def test_old_restart_result_is_hidden_after_a_newer_build(env, tmp_path, monkeyp
     # the updater rebuilt it later on its own (no restart): the failure is no longer news
     status.write_text(json.dumps({'state': 'idle', 'updated_at': t + 60}))
     assert a.get('/api/dabmux').json['restart_result'] is None
+
+
+def test_schedule_with_time_slots(env):
+    app, cfg, root = env
+    a, ah = _admin(env)
+    body = {'name': 'Opt-out', 'repeat': 'weekly', 'enabled': True,
+            'actions': [{'type': 'label', 'station': '2501', 'label': 'Opt Out'}],
+            'slots': [{'days': [0, 1, 2, 3], 'start': '18:00', 'end': '20:00'},
+                      {'days': [4], 'start': '12:00', 'end': '14:00'}, {'days': [4], 'start': '18:00', 'end': '22:00'}]}
+    r = a.post('/api/schedule', json=body, headers=ah)
+    assert r.status_code == 200, r.json
+    ev = [e for e in a.get('/api/schedule').json['events'] if e['name'] == 'Opt-out'][0]
+    assert [x['end'] for x in ev['slots']] == ['20:00', '14:00', '22:00'] and ev['next_text']
+    body['slots'].append({'days': [4], 'start': '13:00', 'end': '15:00'})
+    r = a.put(f"/api/schedule/{ev['id']}", json=body, headers=ah)
+    assert r.status_code == 400 and 'overlap' in r.json['error']
