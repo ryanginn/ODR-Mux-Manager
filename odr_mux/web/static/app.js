@@ -1070,7 +1070,13 @@ function sharedCard(list) {
         h("td", { class: "small" }, `${o.bitrate ? o.bitrate + " kbps · " : ""}${o.cu} CU`),
         isEditor() ? h("td", { class: "nowrap" }, btn("Own audio", { icon: "play", onclick: async () => {
           try { await api("POST", `/api/stations/${encodeURIComponent(o.id)}/onair`); toast("Staged. Apply under Changes.", "ok"); pokeStatus(); route(); } catch (e) { /* toasted */ }
-        } })) : null))))));
+        } }), iconBtn("trash", "Remove", () => removeParked(o.label || o.id, o.id))) : null))))));
+}
+
+// remove a station that is off air or sharing audio: it is not in the numbered list, so nothing is renumbered
+async function removeParked(label, id, after) {
+  if (!(await confirmDialog(`Remove ${label} for good? Its service, subchannel, encoders, announcements and linking are deleted (slides are archived). Other stations keep their numbers. Staged as a change: Apply under Changes.`, { okText: "Remove", danger: true }))) return;
+  try { await api("DELETE", `/api/stations/${encodeURIComponent(id)}/offair`); toast("Staged. Apply under Changes.", "ok"); pokeStatus(); after ? after() : route(); } catch (e) { /* toasted */ }
 }
 
 function offAirCard(list) {
@@ -1084,7 +1090,7 @@ function offAirCard(list) {
         h("td", null, `${o.type || ""} ${o.bitrate ? o.bitrate + "k" : ""}`), h("td", { class: "mono" }, o.cu), h("td", { class: "small muted" }, o.since || ""),
         isEditor() ? h("td", { class: "nowrap" }, btn("Put on air", { icon: "play", onclick: async () => {
           try { await api("POST", `/api/stations/${encodeURIComponent(o.id)}/onair`); toast("Staged. Apply under Changes to put it back on air.", "ok"); pokeStatus(); route(); } catch (e) { /* toasted */ }
-        } })) : null))))));
+        } }), iconBtn("trash", "Remove", () => removeParked(o.label || o.id, o.id))) : null))))));
 }
 
 function inputOptions() {
@@ -1304,7 +1310,8 @@ async function stationDetail(root, id, tab) {
     } }));
   }
   if (isEditor()) {
-    actions.appendChild(btn("Remove station", { cls: "danger ghost", icon: "trash", onclick: async () => {
+    actions.appendChild(btn("Remove station", { cls: "danger ghost", icon: "trash", onclick: () => {
+      if (s.offair || s.sharing) { removeParked(s.label || id, id, () => { location.hash = "#/stations"; }); return; }
       location.hash = "#/stations";
       toast("Mark it for removal with the bin icon, then Preview changes to see what gets renumbered.");
     } }));

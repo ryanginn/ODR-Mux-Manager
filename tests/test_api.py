@@ -530,3 +530,23 @@ def test_schedule_with_time_slots(env):
     body['slots'].append({'days': [4], 'start': '13:00', 'end': '15:00'})
     r = a.put(f"/api/schedule/{ev['id']}", json=body, headers=ah)
     assert r.status_code == 400 and 'overlap' in r.json['error']
+
+
+def test_off_air_and_sharing_stations_can_be_removed(env):
+    a, ah = _admin(env)
+    lst = a.get('/api/stations').json
+    audio = [s for s in lst['stations'] if s['kind'] == 'audio']
+    off, sharer, host = audio[0]['id'], audio[1]['id'], audio[2]['id']
+    before = {s['id']: s['subchannel_uid'] for s in audio[3:]}
+    assert a.post(f'/api/stations/{off}/offair', headers=ah).status_code == 200
+    assert a.post(f'/api/stations/{sharer}/share', json={'with': host}, headers=ah).status_code == 200
+    for sid in (off, sharer):
+        r = a.delete(f'/api/stations/{sid}/offair', headers=ah)
+        assert r.status_code == 200, r.json
+    lst = a.get('/api/stations').json
+    assert not lst['offair'] and not lst['shared']
+    ids = [s['id'] for s in lst['stations']]
+    assert off not in ids and sharer not in ids and host in ids
+    assert {s['id']: s['subchannel_uid'] for s in lst['stations'] if s['id'] in before} == before   # not renumbered
+    assert a.get(f'/api/stations/{off}').status_code == 404
+    assert a.delete(f'/api/stations/{host}/offair', headers=ah).status_code == 400     # on air: use the list

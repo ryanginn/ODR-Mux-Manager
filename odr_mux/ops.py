@@ -895,3 +895,20 @@ def _free_subch_id(p: Project) -> int:
         if i not in used:
             return i
     raise OpError('No free subchannel id.')
+
+
+def remove_off_air(p: Project, key: str, stamp: str = '') -> dict:
+    """Delete a station that is off air (or carrying another station's audio) for good: its service,
+    subchannel, components, announcements, linking, encoders and slide folder, as a removal from the
+    Stations list does. Other stations keep their numbers."""
+    import time
+    from . import renumber
+    if not is_off_air(p, key):
+        raise OpError('This station is not off air.')
+    put_on_air(p, key, check=False)
+    st = p.station(key)
+    if st is None:
+        raise OpError('Station not found.')
+    fs: List[dict] = []
+    renumber._remove_station(p, st, fs, stamp or time.strftime('%Y%m%d-%H%M%S'))
+    return {'id': key, 'label': st['label'], 'fs': fs}

@@ -315,8 +315,11 @@ def reconfigure_check(live, draft) -> tuple:
     return True, ''
 
 
-def wait_reconfigure(rc: 'RemoteControl', timeout: float = 10.0) -> str:
-    """Ask for a reconfiguration and wait for the result: ok | rejected: … | failed: …"""
+def wait_reconfigure(rc: 'RemoteControl', timeout: float = 20.0) -> str:
+    """Ask for a reconfiguration and wait for the result: ok | rejected: … | failed: …
+
+    A change to the subchannels or services is announced in the FIC about 6 s before odr-dabmux
+    switches, so "pending" lasts that long."""
     import time
     rc.set('mux', 'reconfigure', 1)
     end = time.time() + timeout

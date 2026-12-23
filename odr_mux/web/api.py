@@ -573,6 +573,14 @@ def station_share(sid):
     return jsonify(ok=True)
 
 
+@bp.delete('/api/stations/<sid>/offair')
+@require('editor')
+def station_remove_offair(sid):
+    """Remove an off-air (or sharing) station for good."""
+    _edit(lambda p: ops.remove_off_air(p, sid), f'station {sid}: remove (off air)')
+    return jsonify(ok=True)
+
+
 @bp.post('/api/stations/<sid>/onair')
 @require('editor')
 def station_onair(sid):
