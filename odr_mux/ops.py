@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from . import cu as cumod
-from .encoders import (Args, set_codec, set_input, tool_of, effective_codec, parse_tcp, is_local)
+from .encoders import (Args, audio_outputs, set_codec, set_input, tool_of, effective_codec, parse_tcp, is_local)
 from .infofile import Node, parse_int, with_port, split_uri
 from .project import Project, slug, station_key
 from .secrets import unmask
@@ -1005,12 +1005,87 @@ def remove_programs(p: Project, names: List[str]) -> dict:
     for name in names:
         if name in enc:
             raise OpError(f'{name} is a station\'s encoder: remove the station instead.')
-        sec = p.program(name)
-        if sec is None:
+        secs = [x for x in p.programs() if x.program == name]   # a copy in another file goes too
+        if not secs:
             continue                        # not in the mux's files: nothing to remove here
-        sec.file.remove_section(sec)
+        for sec in secs:
+            sec.file.remove_section(sec)
         fs.append({'op': 'stop_program', 'name': name})
     return {'fs': fs, 'removed': [f['name'] for f in fs]}
+
+
+# ------------------------------------------------------------------ encoders that feed a station
+def feeding_programs(p: Project, st: dict) -> List[str]:
+    """Names of every program that feeds station `st`: the encoders it is matched with, any other
+    odr-audioenc sending to its input port, and the odr-padenc programs paired with those."""
+    names = {x for x in (st.get('audio_program'), st.get('pad_program'), st.get('dmb_program')) if x}
+    port = st.get('port')
+    socks = set()
+    for sec in p.programs():
+        if tool_of(sec.argv) != 'audioenc':
+            continue
+        a = Args.parse(sec.argv)
+        if sec.program in names or (port and any(o['local'] and o['port'] == port for o in audio_outputs(a))):
+            names.add(sec.program)
+            if a.get('pad-socket'):
+                socks.add(a.get('pad-socket'))
+    for sec in p.programs():
+        if tool_of(sec.argv) == 'padenc' and Args.parse(sec.argv).get('output') in socks:
+            names.add(sec.program)
+    return sorted(names)
+
+
+def encoder_owners(p: Project) -> dict:
+    """program name -> station id, for every station on air, off air or carrying another's audio."""
+    q = Project.from_texts(p.root, p.mux_path, p.texts(), settings=p.settings)
+    for o in offair_stations(q) + shared_stations(q):
+        try:
+            put_on_air(q, o['id'], check=False)
+        except OpError:
+            pass
+    owners = {}
+    stations = q.stations()
+    for st in stations:          # the matched pair first, so a duplicate never takes a station's own
+        for n in (st.get('audio_program'), st.get('pad_program'), st.get('dmb_program')):
+            if n:
+                owners.setdefault(n, st['id'])
+    for st in stations:
+        for n in feeding_programs(q, st):
+            owners.setdefault(n, st['id'])
+    return owners
+
+
+def leftover_encoders(p: Project, keep=()) -> List[dict]:
+    """odr-audioenc / odr-padenc programs in the mux's files that no station uses (on air or off),
+    e.g. a second encoder left behind by a removed station. Encoders that only send to another mux,
+    and programs in `keep` (attached by hand), are not counted."""
+    owners = encoder_owners(p)
+    keep = set(keep)
+    audio_socks = {}
+    out = []
+    progs = p.programs()
+    for sec in progs:
+        if tool_of(sec.argv) == 'audioenc':
+            a = Args.parse(sec.argv)
+            audio_socks.setdefault(a.get('pad-socket'), []).append(sec.program)
+    for sec in progs:
+        n, t = sec.program, tool_of(sec.argv)
+        if n in owners or n in keep or t not in ('audioenc', 'padenc'):
+            continue
+        a = Args.parse(sec.argv)
+        if t == 'audioenc':
+            ports = [o['port'] for o in audio_outputs(a) if o['local'] and o['port']]
+            if not ports:
+                continue                          # feeds another mux only
+            why = f'sends to port {ports[0]}, which no station takes'
+        else:
+            users = audio_socks.get(a.get('output'), [])
+            if any(u in owners or u in keep for u in users):
+                continue
+            why = f'its PAD ({a.get("output") or "?"}) goes to no station\'s encoder'
+        if not any(x['name'] == n for x in out):
+            out.append({'name': n, 'tool': t, 'file': str(sec.file.path), 'why': why})
+    return out
 
 
 # ------------------------------------------------------------------ now playing

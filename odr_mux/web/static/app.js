@@ -3007,7 +3007,7 @@ boot();
 
 /* ============================== processes ============================== */
 
-const PROC_KIND = { audio: "Audio encoder", pad: "PAD encoder", dmb: "DMB encoder", helper: "Helper", dabmux: "odr-dabmux", other: "Other" };
+const PROC_KIND = { audio: "Audio encoder", pad: "PAD encoder", dmb: "DMB encoder", helper: "Helper", leftover: "Left-over encoder", dabmux: "odr-dabmux", other: "Other" };
 
 async function pageProcesses(root) {
   setCrumbs("Processes");
@@ -3029,12 +3029,13 @@ async function pageProcesses(root) {
     const cls = p.state === "RUNNING" ? "green" : ["STARTING", "BACKOFF", "NOT LOADED"].includes(p.state) ? "amber" : p.state === "STOPPED" ? "" : "red";
     return h("span", { class: "chip " + cls }, p.state.toLowerCase());
   };
-  const byKind = { station: [], other: [] };
-  d.programs.forEach((p) => (p.station || ["audio", "pad", "dmb", "dabmux"].includes(p.kind) ? byKind.station : byKind.other).push(p));
+  const byKind = { station: [], other: [], leftover: [] };
+  d.programs.forEach((p) => (p.kind === "leftover" ? byKind.leftover : p.station || ["audio", "pad", "dmb", "dabmux"].includes(p.kind) ? byKind.station : byKind.other).push(p));
   const row = (p) => h("tr", null,
     h("td", null, h("b", { class: "mono small" }, p.name), h("div", { class: "small muted" }, PROC_KIND[p.kind] || p.kind,
       p.station ? [" · ", h("a", { href: `#/stations/${encodeURIComponent(p.station)}/service` }, p.station_label || p.station)] : "",
-      p.config ? [" · ", h("span", { class: "mono" }, p.config.command)] : "")),
+      p.leftover ? [" · ", h("span", { class: "text-amber" }, p.leftover)] : "",
+      p.config ? [" · ", h("span", { class: "mono", title: p.config.file }, p.config.file.split("/").pop()), " · ", h("span", { class: "mono" }, p.config.command)] : "")),
     h("td", null, stateChip(p), h("div", { class: "small muted" }, p.state === "RUNNING" && p.start ? "up " + fmtDur(Date.now() / 1000 - p.start) : (p.description || ""))),
     h("td", { class: "small" }, p.watched ? h("span", { class: "chip green" }, icon("heart"), "auto-restart") : h("span", { class: "muted" }, "not watched"),
       p.retry ? h("div", { class: "small text-red" }, `${p.retry.attempts} attempt${p.retry.attempts === 1 ? "" : "s"}, next in ${p.retry.next_in}s`) : null),
@@ -3043,7 +3044,7 @@ async function pageProcesses(root) {
       ed && p.state && p.state !== "NOT LOADED" ? (p.state === "RUNNING" ? iconBtn("refresh", "Restart", () => act(p, "restart")) : iconBtn("play", "Start", () => act(p, "start"))) : null,
       ed && p.state === "RUNNING" && p.kind !== "dabmux" ? iconBtn("pause", "Stop", () => act(p, "stop")) : null,
       ed && (p.kind === "helper" || p.kind === "other") ? iconBtn("edit", "Attach / edit", () => helperEditor(d, p)) : null,
-      ed && p.kind === "helper" && p.in_config ? iconBtn("trash", "Delete", async () => {
+      ed && (p.kind === "helper" || p.kind === "leftover") && p.in_config ? iconBtn("trash", "Delete", async () => {
         if (!(await confirmDialog(`Delete ${p.name} from ${p.config.file.split("/").pop()}? Staged as a change: supervisor stops it on Apply.`, { okText: "Delete", danger: true }))) return;
         try { await api("DELETE", `/api/processes/${encodeURIComponent(p.name)}`); toast("Staged. Apply under Changes.", "ok"); pokeStatus(); route(); } catch (e) { /* toasted */ }
       }) : null));
@@ -3065,6 +3066,13 @@ async function pageProcesses(root) {
       h("div", { class: "grid-2" }, field("Restart an audio encoder after no data for (s)", nodata, { hint: "When odr-dabmux has received nothing from a running encoder for this long (a stalled stream). 0 = off; 15 to 3600." })),
       ed ? h("div", null, btn("Save", { cls: "ghost sm", onclick: saveSettings })) : null,
       h("p", { class: "small muted" }, "supervisor's own autorestart gives up after a few quick failures (FATAL). The watchdog then tries again after 10 s, 30 s, 1, 2 and every 5 minutes. A program stopped on purpose (STOPPED) is left alone.")),
+    byKind.leftover.length ? h("div", { class: "card mt" }, h("div", { class: "card-head" }, h("h2", null, "Left-over encoders"), h("span", { class: "spacer" }),
+      ed ? btn(`Remove all ${byKind.leftover.length}`, { cls: "danger sm", icon: "trash", onclick: async () => {
+        if (!(await confirmDialog(`Delete these ${byKind.leftover.length} encoders from the supervisor files? No station uses them. Staged as a change: supervisor stops any that run when you Apply.`, { okText: "Delete them", danger: true }))) return;
+        try { const r = await api("POST", "/api/processes/remove-leftovers"); toast(`${r.removed.length} staged for removal. Apply under Changes.`, "ok"); pokeStatus(); route(); } catch (e) { /* toasted */ }
+      } }) : null),
+      h("p", { class: "small muted card-pad", style: "padding-top: 0" }, "odr-audioenc and odr-padenc programs that no station (on air or off) takes audio or PAD from, for example a second encoder left behind when its station was removed. \"not loaded\" ones are not running; any that run still use their stream and CPU."),
+      table(byKind.leftover)) : null,
     h("div", { class: "card mt" }, h("div", { class: "card-head" }, h("h2", null, "Stations")), table(byKind.station)),
     byKind.other.length ? h("div", { class: "card mt" }, h("div", { class: "card-head" }, h("h2", null, "Other programs"),
       h("span", { class: "small muted" }, "Not attached to a station. Attach one to watch it.")), table(byKind.other)) : null,
