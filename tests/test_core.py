@@ -1575,3 +1575,38 @@ def test_removing_a_station_in_keep_mode_moves_nobody_else():
     renumber.apply(p, ids, remove=[ids[1]], mode='keep')
     for s in p.stations():
         assert (s['subchannel_uid'], s['port'], s['ptag']) == before[s['id']]
+
+
+def _add_enc(p, name, port, sock):
+    f = next(iter(p.sups.values()))
+    f.add_program(name, {'autostart': 'true'}, argv=['/usr/local/bin/odr-audioenc', '--gst-uri=http://x/y', '-b', '48',
+                                                     f'--pad-socket={sock}', '-e', f'tcp://127.0.0.1:{port}'])
+    f.add_program(name.replace('audio', 'pad'), {'autostart': 'true'},
+                  argv=['/usr/local/bin/odr-padenc', '--dir=/tmp/x', f'--output={sock}'])
+
+
+def test_removing_a_station_removes_every_encoder_that_feeds_it():
+    p = Project.load(MP2)
+    st = p.station('2501')
+    _add_enc(p, 'odr-audioencoder-second', st['port'], 'second')        # a 2nd encoder on its port
+    fs = []
+    renumber._remove_station(p, st, fs, 'x')
+    gone = {f['name'] for f in fs if f['op'] == 'stop_program'}
+    assert {st['audio_program'], st['pad_program'], 'odr-audioencoder-second', 'odr-padencoder-second'} <= gone
+    names = {sec.program for sec in p.programs()}
+    assert not names & gone
+    assert all(s['audio_program'] in names for s in p.stations())        # the others keep theirs
+
+
+def test_left_over_encoders_are_found_but_off_air_ones_are_not():
+    p = Project.load(MP2)
+    _add_enc(p, 'odr-audioencoder-ghost', 9999, 'ghost')                  # no station takes port 9999
+    off = p.station('2502')
+    ops.take_off_air(p, '2502')
+    left = {x['name'] for x in ops.leftover_encoders(p)}
+    assert left == {'odr-audioencoder-ghost', 'odr-padencoder-ghost'}
+    owners = ops.encoder_owners(p)
+    assert owners[off['audio_program']] == '2502' and owners[off['pad_program']] == '2502'
+    assert ops.leftover_encoders(p, keep=['odr-audioencoder-ghost']) == []     # attached by hand: kept
+    res = ops.remove_programs(p, sorted(left))
+    assert set(res['removed']) == left and not ops.leftover_encoders(p)

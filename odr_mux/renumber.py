@@ -148,9 +148,12 @@ def impact_report(p: Project, by_id, result_stations, removed) -> List[dict]:
     for rm in removed:
         s = by_id[rm['id']]
         items = ['Service, subchannel and components are removed from the mux.']
-        if s['audio_program']:
-            items.append(f'Encoders {s["pad_program"] or ""} {s["audio_program"]} are removed from supervisor '
-                         f'(stopped on Apply).'.replace('  ', ' '))
+        from .ops import encoder_owners, feeding_programs
+        others = {n for n, sid in encoder_owners(p).items() if sid != s['id']}
+        progs = [n for n in feeding_programs(p, s) if n not in others]
+        if progs:
+            items.append(f'Encoder{"s" if len(progs) > 1 else ""} {", ".join(progs)} '
+                         f'{"are" if len(progs) > 1 else "is"} removed from supervisor (stopped on Apply).')
         if s.get('mot_dir'):
             items.append(f'MOT folder {s["mot_dir"]} is archived to {Path(s["mot_dir"]).parent}/_removed/.')
         if s['feed'] == 'external':
@@ -324,12 +327,14 @@ def _remove_station(p: Project, s: dict, fs: List[dict], stamp: str):
     for cl in list(an.children if an is not None and an.children else []):
         if cl.get('subchannel') == sc_uid:
             an.remove(cl)
-    for name in (s['pad_program'], s['audio_program'], s.get('dmb_program')):
-        if name:
-            sec = p.program(name)
-            if sec is not None:
-                sec.file.remove_section(sec)
-            fs.append({'op': 'stop_program', 'name': name})
+    from .ops import encoder_owners, feeding_programs
+    others = {n for n, sid in encoder_owners(p).items() if sid != s['id']}
+    for name in feeding_programs(p, s):
+        if name in others:
+            continue                      # another station's encoder (it only shares a socket name)
+        for sec in [x for x in p.programs() if x.program == name]:
+            sec.file.remove_section(sec)
+        fs.append({'op': 'stop_program', 'name': name})
     p.parked.pop(s['id'], None)
     md = s.get('mot_dir')
     if md:

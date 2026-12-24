@@ -12,7 +12,7 @@ from flask import Blueprint, current_app, g, jsonify, make_response, request, se
 
 from .. import __version__, capabilities, checker, config as cfgmod, db, ops, renumber, security
 from ..cu import TOTAL_CU, UEP_TABLE, MP2_BITRATES_48K, MP2_BITRATES_24K
-from ..encoders import Args
+from ..encoders import Args, tool_of
 from ..infofile import parse_int
 from .. import linkage
 from ..project import Project, merge_json, find_mux_files, find_supervisor_files
@@ -2211,6 +2211,13 @@ def get_processes():
         for k in ('audio_program', 'pad_program', 'dmb_program'):
             if s.get(k):
                 enc[s[k]] = (s['id'], k.split('_')[0])
+    # encoders of off-air stations, and second encoders on a station's port, belong to that station
+    kinds = {'audioenc': 'audio', 'padenc': 'pad'}
+    tools = {sec.program: tool_of(sec.argv) for sec in draft.programs()}
+    for n, sid in ops.encoder_owners(draft).items():
+        enc.setdefault(n, (sid, kinds.get(tools.get(n), 'dmb')))
+    attached = {n for n, h in helpers.items() if h.get('station')}
+    leftover = {x['name']: x for x in ops.leftover_encoders(draft, keep=attached)}
     try:
         procs, err = ws().supervisor().processes(), None
     except Exception as e:
@@ -2226,12 +2233,20 @@ def get_processes():
         h = helpers.get(n) or {}
         if kind is None:
             st_id = h.get('station')
-            kind = 'dabmux' if n == dabmux else 'helper' if (h or n in in_files) else 'other'
+            kind = 'dabmux' if n == dabmux else 'leftover' if n in leftover else 'helper' if (h or n in in_files) else 'other'
         conf = in_files.get(n)
+        desc = ''
+        if pi:
+            desc = pi.get('description')
+        elif conf and n not in live_files:
+            desc = 'added; goes live with Apply'
+        elif not err:
+            desc = ('not running: supervisord has not loaded it (its file is not in supervisord\'s [include], '
+                    'or supervisor was not told to re-read it)')
         rows.append({
             'name': n, 'kind': kind, 'station': st_id, 'station_label': labels.get(st_id) if st_id else None,
             'state': pi['statename'] if pi else ('NOT LOADED' if not err else None),
-            'description': pi.get('description') if pi else ('added; goes live with Apply' if conf and n not in live_files else ''),
+            'description': desc, 'leftover': (leftover.get(n) or {}).get('why'),
             'start': pi.get('start') if pi else None,
             'watched': n in watched or (kind in ('audio', 'pad', 'dmb')), 'watch': bool(h.get('watch')),
             'in_config': conf is not None,
@@ -2329,6 +2344,22 @@ def update_process(name):
     data = _helper_body(name)
     _edit(lambda p: ops.save_helper(p, name, data, create=False), f'change program {name}')
     return jsonify(ok=True)
+
+
+@bp.post('/api/processes/remove-leftovers')
+@require('editor')
+def remove_leftover_encoders():
+    """Delete every encoder no station uses (staged; supervisor stops them on Apply)."""
+    w = wdog()
+    attached = {n for n, h in (w.helpers() if w else {}).items() if h.get('station')}
+    res = _edit(lambda p: ops.remove_programs(p, [x['name'] for x in ops.leftover_encoders(p, keep=attached)]),
+                'remove left-over encoders')
+    if not res['removed']:
+        raise ApiError('There are no left-over encoders.')
+    if w:
+        w.forget(res['removed'])
+    audit('processes.remove_leftovers', ', '.join(res['removed']))
+    return jsonify(ok=True, removed=res['removed'])
 
 
 @bp.delete('/api/processes/<name>')
