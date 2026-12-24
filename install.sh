@@ -91,7 +91,7 @@ id "$RUN_USER" >/dev/null 2>&1 || die "user $RUN_USER does not exist"
 RUN_GROUP=$(id -gn "$RUN_USER")
 
 if command -v apt-get >/dev/null; then
-    apt-get install -y -qq python3 python3-venv python3-pip python3-zmq >/dev/null || warn "apt-get failed; continuing"
+    apt-get install -y -qq python3 python3-venv python3-pip python3-zmq python3-pil >/dev/null || warn "apt-get failed; continuing"
 else
     warn "Not a Debian/Ubuntu system - make sure python3 (>= 3.9) with venv is installed."
 fi

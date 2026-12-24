@@ -40,11 +40,12 @@ DLPLUS_TYPES = {1: 'title', 2: 'album', 3: 'track', 4: 'artist', 5: 'composition
                 8: 'composer', 9: 'band', 10: 'comment', 11: 'genre', 12: 'news', 13: 'news.local', 14: 'stock',
                 15: 'sport', 16: 'lottery', 17: 'horoscope', 18: 'daily', 19: 'health', 20: 'event', 21: 'scene',
                 22: 'cinema', 23: 'tv', 24: 'datetime', 25: 'weather', 26: 'traffic', 27: 'alarm',
-                28: 'advertisement', 29: 'url', 30: 'other', 31: 'now', 32: 'next', 33: 'part', 34: 'host',
-                35: 'editorial', 36: 'frequency', 37: 'homepage', 38: 'subchannel', 39: 'phone.hotline',
-                40: 'phone.studio', 41: 'phone', 42: 'sms.studio', 43: 'sms', 44: 'email.hotline',
-                45: 'email.studio', 46: 'email', 47: 'mms', 48: 'chat', 49: 'chat.centre', 50: 'vote.question',
-                51: 'vote.centre', 59: 'place', 60: 'appointment', 61: 'identifier', 62: 'purchase', 63: 'get_data'}
+                28: 'advertisement', 29: 'url', 30: 'other', 31: 'station.short', 32: 'station', 33: 'now',
+                34: 'next', 35: 'part', 36: 'host', 37: 'editorial', 38: 'frequency', 39: 'homepage',
+                40: 'subchannel', 41: 'phone.hotline', 42: 'phone.studio', 43: 'phone', 44: 'sms.studio',
+                45: 'sms', 46: 'email.hotline', 47: 'email.studio', 48: 'email', 49: 'mms', 50: 'chat',
+                51: 'chat.centre', 52: 'vote.question', 53: 'vote.centre', 59: 'place', 60: 'appointment',
+                61: 'identifier', 62: 'purchase', 63: 'get_data'}
 
 
 def parse_dls_text(raw: str) -> dict:
@@ -237,6 +238,8 @@ class Monitor:
         self._procs = (0.0, None, None)
         self._project_cache = (0, None)
         self.onair = None
+        from .watchdog import Watchdog
+        self.watchdog = Watchdog(workspace, cfg)
 
     def start(self):
         if self._thread:
@@ -298,12 +301,15 @@ class Monitor:
         # supervisor
         # encoder state every 5 s (via sudo supervisorctl that is a process spawn + an auth.log line each time)
         procs = None
+        fresh = False
         if time.time() - self._procs[0] >= 5:
+            fresh = True
             try:
                 self._procs = (time.time(), self.ws.supervisor().processes(), None)
             except Exception as e:
                 self._procs = (time.time(), None, str(e)[:300])
         procs = self._procs[1]
+        helpers = self.watchdog.helpers()
         snap['supervisor'] = {'ok': procs is not None, 'error': self._procs[2]} if self._procs[0] else None
         # stats sockets
         stations = p.stations()
@@ -378,6 +384,15 @@ class Monitor:
             elif d['glitching']:
                 d['alerts'].append({'sev': 'warning', 'code': 'unstable',
                                     'msg': f'Buffer under/overruns in the last minute ({xr} since start)'})
+            # helper programs attached to this station (Processes page)
+            d['helpers'] = []
+            for name, hp in sorted(helpers.items()):
+                if hp.get('station') == s['id']:
+                    pi = (procs or {}).get(name)
+                    st_h = pi['statename'] if pi else ('NOT LOADED' if procs is not None else None)
+                    d['helpers'].append({'name': name, 'state': st_h})
+                    if st_h and st_h != 'RUNNING':
+                        d['alerts'].append({'sev': 'warning', 'code': 'helper-down', 'msg': f'{name} {st_h.lower()}'})
             for k in ('audio', 'pad', 'dmb'):
                 if d[k] and d[k]['state'] not in ('RUNNING',):
                     d['alerts'].append({'sev': 'error' if k in ('audio', 'dmb') else 'warning', 'code': f'{k}-down',
@@ -391,6 +406,12 @@ class Monitor:
             snap['onair'] = self.onair.status()
         with self.lock:
             self.snapshot = snap
+        if fresh and procs is not None:
+            try:
+                self.watchdog.tick(stations, procs, snap['stations'])
+            except Exception as e:
+                with self.lock:
+                    self.snapshot['watchdog_error'] = str(e)[:300]
 
     def get(self) -> dict:
         with self.lock:

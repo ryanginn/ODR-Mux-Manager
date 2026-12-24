@@ -19,6 +19,45 @@ it imports what is there, without changing anything until you click **Apply**.
   dynamic PTY change that's waiting), any announcement it is sending, L/R levels and DLS; plus
   capacity used, odr-dabmux up/down, off-air stations and a reminder of unapplied changes.
   Station monitors see their own stations only.
+- **Processes**: every program supervisor runs, by station: encoders, and helpers such as DL Plus
+  or now-playing scripts, with their state, uptime, log, and Restart/Start/Stop.
+  - **Watchdog**: supervisor's `autorestart` gives up on a program that fails quickly a few times
+    (FATAL), e.g. an encoder whose stream is down. The watchdog starts station encoders and watched
+    helpers again after 10 s, 30 s, 1, 2 and then every 5 minutes, and can restart an audio encoder
+    that runs but has sent odr-dabmux no data for a while (60 s by default; 0 turns it off).
+    Programs stopped on purpose are left alone; nothing is touched during an Apply.
+  - **Attach** any program (also one defined outside the mux's supervisor files) to a station:
+    it is watched, its state shows in the station's alerts, and removing the station offers to
+    remove it from the config too.
+  - **Add helper**: name, command, directory and user; written into one of the mux's supervisor
+    files as a staged change that starts on Apply. Helpers in those files can be edited or deleted.
+- **Now playing** (per station, for stations encoded here): DLS text with DL Plus and slides made
+  from what is playing, sent by the station's own odr-padenc.
+  - **Inputs**: mAirList, mRemoteList, AzuraCast, RadioBOSS, any JSON address (map its fields), or
+    the station's own stream (its ICY title, split as "Artist - Title" or "Title - Artist").
+    Or take a ready-made slide and an ODR-format DLS file from two URLs.
+  - **Delay**: the text and slides change when listeners hear the song, not when the playout starts it.
+  - **DLS**: build the text from blocks (`{Artist} - {Title}`, `"{Title}" {Artist}`, `{TITLE}` in
+    capitals, `[ by {Artist}]` left out when empty), a between-songs text for jingles and ads, and
+    messages shown in turn while a song plays (studio number, website…) with DL Plus tags such as
+    phone or email so receivers can act on them.
+  - **Slides**: eight designs drawn at 320×240 and kept under a size you choose (20 kB by default), with
+    the cover from the playout (or iTunes, if you allow it), the station's logos, a between-songs slide,
+    and a carousel of extra slides (backgrounds, ads, promos) shown between now-playing slides.
+  - **Sent early**: from the PAD bandwidth (codec, rate, PAD length, DLS share) the manager works out
+    how long a slide takes to reach receivers and hands it to odr-padenc that much before the song
+    reaches DAB air, counting the jingles and ads before it; a slide log shows every decision.
+    For this odr-padenc reads a folder the manager feeds one slide at a time
+    (`--dir <folder>/np-slides --sleep 0 --erase`), set up from the tab as a staged change that can be undone.
+  - The *DAB SLS Generator* design is ported from [mrwish7's DAB-SLS-Generator](https://github.com/mrwish7/DAB-SLS-Generator)
+    (GPL-3.0) and credited where you pick it. Poppins and Roboto Condensed (SIL OFL) are included.
+    Most designs use **Proxima Nova**, a commercial font that is not shipped: an admin uploads the
+    licensed `font1.ttf` (regular) and `font2.ttf` (bold) under **Settings → Slide fonts**; until
+    then those designs are drawn in Poppins. Slides need Pillow (installed with the manager).
+- **Station folders**: a station's slides, DLS and stream-title file live in a folder named after
+  the station (`mot/radio-nova`), not its slot (`mot/P05`), so renumbering or moving subchannels never
+  moves them. Existing `P##` folders can be renamed one by one or all at once (**DLS & slides → Folder**);
+  the paths in odr-padenc and odr-audioenc change with them and the folder moves on Apply.
 - **CU map**: where every subchannel sits in the 864 CU, on air now and after Apply. Drag a block
   (or pick in the list) to fix its start CU or put it at the end; the page shows which on-air
   stations would move before anything is saved, and saves to the draft like any other change.
@@ -85,7 +124,8 @@ it imports what is there, without changing anything until you click **Apply**.
     and restarts odr-dabmux when the mux changed
   - **one-click rollback**, folder moves included
 - **Backup & restore** (admin): the whole setup as one .zip: mux and supervisor files, dynamic PTY
-  rules, the schedule and the manager's settings, optionally users (password hashes), stream keys and
+  rules, the schedule, now-playing settings and pictures, the Processes watchdog list and the manager's
+  settings, optionally users (password hashes), stream keys and
   PAD content (DLS files, slides). Stream keys are left out unless you tick them; on restore they are
   filled back in from the server where the URL matches. On a server that already has a mux the
   config is restored into the draft, so you see the diff and Apply it as usual; on a new server it
@@ -141,7 +181,7 @@ encoders keep running; only the web UI restarts. From a shell: `sudo odr-mux-man
 ## Development
 
 ```bash
-pip install flask cheroot pyzmq pytest
+pip install flask cheroot pyzmq Pillow pytest
 python3 -m pytest tests
 python3 -m odr_mux check /path/to/dab        # station list + checks on the command line
 ```

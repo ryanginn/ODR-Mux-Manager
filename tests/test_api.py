@@ -550,3 +550,100 @@ def test_off_air_and_sharing_stations_can_be_removed(env):
     assert {s['id']: s['subchannel_uid'] for s in lst['stations'] if s['id'] in before} == before   # not renumbered
     assert a.get(f'/api/stations/{off}').status_code == 404
     assert a.delete(f'/api/stations/{host}/offair', headers=ah).status_code == 400     # on air: use the list
+
+
+def test_helper_programs_and_station_removal(env):
+    app, cfg, root = env
+    a, ah = _admin(env)
+    st = [s for s in a.get('/api/stations').json['stations'] if s['kind'] == 'audio']
+    sid, other = st[0]['id'], st[1]['id']
+    sup = str(root / 'supervisor' / 'odr-encoders.conf')
+    body = {'name': 'ghr-dlplus-encoder', 'file': sup, 'command': 'python3 run.py', 'directory': '/home/ryan/dab/np/ghr',
+            'user': 'ryan', 'station': sid, 'watch': True}
+    for bad, msg in (({'name': 'bad name'}, 'Program name'), ({'directory': 'np/ghr'}, 'absolute'),
+                     ({'command': 'echo 50%'}, '%%'), ({'name': st[0]['audio_program'] if st[0].get('audio_program') else 'x', 'file': 'nope'}, '')):
+        r = a.post('/api/processes', json={**body, **bad}, headers=ah)
+        assert r.status_code == 400 and msg in r.json['error'], r.json
+    r = a.post('/api/processes', json=body, headers=ah)
+    assert r.status_code == 200, r.json
+    d = a.get('/api/processes').json
+    row = next(x for x in d['programs'] if x['name'] == 'ghr-dlplus-encoder')
+    assert row['kind'] == 'helper' and row['station'] == sid and row['watch'] and row['in_config']
+    assert row['config']['directory'] == '/home/ryan/dab/np/ghr' and 'goes live with Apply' in row['description']
+    assert sup in d['files'] and d['settings'] == {'enabled': True, 'nodata_secs': 60}
+    assert a.post('/api/processes', json=body, headers=ah).status_code == 400          # exists already
+    r = a.put('/api/processes/ghr-dlplus-encoder', json={'command': 'python3 run.py --fast', 'directory': '', 'user': 'ryan'}, headers=ah)
+    assert r.status_code == 200, r.json
+    row = next(x for x in a.get('/api/processes').json['programs'] if x['name'] == 'ghr-dlplus-encoder')
+    assert row['config']['command'] == 'python3 run.py --fast' and row['config']['directory'] == ''
+    # a second helper on another station, and one attached only (not in the mux's files)
+    assert a.post('/api/processes', json={**body, 'name': 'other-helper', 'station': other}, headers=ah).status_code == 200
+    assert a.put('/api/processes/elsewhere/attach', json={'station': sid, 'watch': True}, headers=ah).status_code == 200
+    assert a.put('/api/processes/settings', json={'nodata_secs': 5}, headers=ah).status_code == 400
+    assert a.put('/api/processes/settings', json={'enabled': False, 'nodata_secs': 0}, headers=ah).json == {'enabled': False, 'nodata_secs': 0}
+    # removing the station with its helper: the helper goes from the file; the outside one is detached
+    order = [s['id'] for s in st if s['id'] != sid]
+    r = a.post('/api/stations/reorder', json={'order': order, 'remove': [sid], 'mode': 'keep',
+                                               'remove_helpers': ['ghr-dlplus-encoder', 'other-helper']}, headers=ah)
+    assert r.status_code == 200, r.json
+    d = a.get('/api/processes').json
+    names = {x['name']: x for x in d['programs']}
+    assert 'ghr-dlplus-encoder' not in names                       # deleted
+    assert names['other-helper']['station'] == other               # another station's: not touched
+    assert names['elsewhere']['station'] is None and names['elsewhere']['watch']
+    # delete a helper on its own
+    assert a.delete('/api/processes/other-helper', headers=ah).status_code == 200
+    assert 'other-helper' not in {x['name'] for x in a.get('/api/processes').json['programs']}
+    assert a.delete('/api/processes/elsewhere', headers=ah).status_code == 400  # not in the files
+
+
+def test_now_playing_api_folder_rename_and_backup(env):
+    import base64
+    import io
+    import zipfile
+    from odr_mux.nowplaying.engine import NowPlaying
+    from odr_mux.watchdog import Watchdog
+    app, cfg, root = env
+    ws = app.config['WS']
+    app.config['NOWPLAYING'] = n = NowPlaying(ws, cfg, realtime=False)
+    app.config['WATCHDOG'] = Watchdog(ws, cfg)
+    a, ah = _admin(env)
+    d = a.get('/api/stations/2501/nowplaying').json
+    assert d['config']['enabled'] is False and any(l['id'] == 'mrwish' and l['credit'] for l in d['layouts'])
+    conf = d['config']
+    conf.update(enabled=True)
+    conf['source'].update(kind='mairlist', url='http://127.0.0.1:9/playlist/0/content', password='s3cret')
+    conf['dls']['cycle'] = ['Call <tag42>01 234 5678</tag42>']
+    r = a.put('/api/stations/2501/nowplaying', json=conf, headers=ah)
+    assert r.status_code == 200 and r.json['config']['source']['password'] == '' and r.json['config']['source']['has_password']
+    pv = a.post('/api/stations/2501/nowplaying/dls-preview', json={'template': '"{Title}" {Artist}'}, headers=ah).json
+    assert pv['ok'] and pv['text'].startswith('"') and {t['name'] for t in pv['tags']} >= {'title', 'artist'}
+    assert not a.post('/api/stations/2501/nowplaying/dls-preview', json={'template': '{artist'}, headers=ah).json['ok']
+    png = io.BytesIO()
+    from PIL import Image
+    Image.new('RGB', (64, 64), (200, 0, 40)).save(png, 'PNG')
+    assert a.put('/api/stations/2501/nowplaying/assets/logo', json={'data': base64.b64encode(png.getvalue()).decode()},
+                 headers=ah).status_code == 200
+    # the backup carries the settings and the logo, not the password (unless keys are asked for)
+    z = zipfile.ZipFile(io.BytesIO(a.get('/api/setup-backup').data))
+    assert 'state/nowplaying/2501/logo.img' in z.namelist()
+    assert b's3cret' not in z.read('state/nowplaying.json')
+    with_keys = zipfile.ZipFile(io.BytesIO(a.get('/api/setup-backup?keys=1').data))
+    assert b's3cret' in with_keys.read('state/nowplaying.json')
+    data = a.get('/api/setup-backup').data
+    a.delete('/api/stations/2501/nowplaying/assets/logo', headers=ah)
+    n.put('2501', None)
+    info = a.post('/api/setup-backup/inspect', data=data, headers={**ah, 'Content-Type': 'application/zip'}).json
+    assert info['nowplaying'] == 1
+    res = a.post('/api/setup-backup/restore', json={'parts': {'nowplaying': True}}, headers=ah).json
+    assert res['ok'], res
+    assert n.get('2501')['enabled'] and n.get('2501')['dls']['cycle'] == conf['dls']['cycle']
+    assert 'logo' in n.assets('2501')
+    # folders: a P## folder can take the station's name (a staged change)
+    f = a.get('/api/stations/2501/folder').json
+    assert f['name'] == 'P01' and f['tagged'] and f['suggest'] == 'rte-radio-1'
+    r = a.post('/api/stations/2501/folder', json={'name': 'rte-radio-1'}, headers=ah)
+    assert r.status_code == 200 and r.json['name'] == 'rte-radio-1' and not r.json['tagged']
+    assert a.post('/api/stations/2502/folder', json={'name': 'rte-radio-1'}, headers=ah).status_code == 400
+    r = a.post('/api/folders/name-all', headers=ah).json
+    assert {x['id'] for x in r['renamed']} >= {'2502', '2503'} and all('/P0' not in x['to'] for x in r['renamed'])

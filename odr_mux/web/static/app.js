@@ -525,6 +525,7 @@ const NAV = [
   ["MONITOR", [
     ["monitor", "On air", "activity", () => true],
     ["dash", "Dashboard", "phone", () => true],
+    ["procs", "Processes", "heart", isViewer],
     ["stations", "Stations", "grid", isViewer],
     ["ensemble", "Ensemble", "layers", isViewer],
   ]],
@@ -645,7 +646,7 @@ function route() {
   const pages = { monitor: pageMonitor, stations: pageStations, ensemble: pageEnsemble, linking: pageLinking, announcements: pageAnnouncements, schedule: pageSchedule,
     data: pageData, dmb: pageDmb, outputs: pageOutputs, checks: pageChecks, changes: pageChanges, files: pageFiles,
     import: pageImport, users: pageUsers, settings: pageSettings, audit: pageAudit, account: pageAccount,
-    dash: pageDashboard, cumap: pageCuMap, backup: pageBackup };
+    dash: pageDashboard, cumap: pageCuMap, backup: pageBackup, procs: pageProcesses };
   let fn = pages[key] || pageMonitor;
   if (!isViewer() && key !== "account" && key !== "dash") fn = pageMonitor;
   if (!S.configured && isViewer() && !["import", "users", "settings", "audit", "account", "backup"].includes(key)) fn = isAdmin() ? pageImport : pageNotConfigured;
@@ -1026,9 +1027,11 @@ async function pageStations(root, parts) {
         pl.impact.map((it) => h("div", { class: "card card-pad impact" + (it.removed ? " removed" : "") }, h("b", null, (it.removed ? "Removed: " : "") + it.label),
           h("ul", null, it.items.map((x) => h("li", null, x)))))) : null,
       h("p", { class: "small muted" }, "Nothing is changed on air until you Apply. MOT folders are renamed on Apply (two-step, so nothing gets overwritten); a backup is taken first."));
+    const hp = await helperPicker(body.remove);
+    if (hp.el) content.insertBefore(hp.el, content.lastChild);
     const m = modal({ title: "Review station changes", body: content, wide: true,
       foot: [btn("Cancel", { onclick: () => m.close() }), btn("Stage these changes", { cls: "primary", onclick: async () => {
-        try { await api("POST", "/api/stations/reorder", body); m.close(); toast("Staged. Review and apply under Changes.", "ok"); pokeStatus(); route(); } catch (e) { /* toasted */ }
+        try { await api("POST", "/api/stations/reorder", { ...body, remove_helpers: hp.names() }); m.close(); toast("Staged. Review and apply under Changes.", "ok"); pokeStatus(); route(); } catch (e) { /* toasted */ }
       } })] });
   };
   draw();
@@ -1075,8 +1078,34 @@ function sharedCard(list) {
 
 // remove a station that is off air or sharing audio: it is not in the numbered list, so nothing is renumbered
 async function removeParked(label, id, after) {
-  if (!(await confirmDialog(`Remove ${label} for good? Its service, subchannel, encoders, announcements and linking are deleted (slides are archived). Other stations keep their numbers. Staged as a change: Apply under Changes.`, { okText: "Remove", danger: true }))) return;
-  try { await api("DELETE", `/api/stations/${encodeURIComponent(id)}/offair`); toast("Staged. Apply under Changes.", "ok"); pokeStatus(); after ? after() : route(); } catch (e) { /* toasted */ }
+  const hp = await helperPicker([id]);
+  const m = modal({ title: `Remove ${label}`, body: h("div", { class: "stack" },
+      h("p", null, `Remove ${label} for good? Its service, subchannel, encoders, announcements and linking are deleted (slides are archived). Other stations keep their numbers. Staged as a change: Apply under Changes.`), hp.el),
+    foot: [btn("Cancel", { onclick: () => m.close() }), btn("Remove", { cls: "danger", onclick: async () => {
+      try {
+        await api("DELETE", `/api/stations/${encodeURIComponent(id)}/offair`, { remove_helpers: hp.names() });
+        m.close(); toast("Staged. Apply under Changes.", "ok"); pokeStatus(); after ? after() : route();
+      } catch (e) { /* toasted */ }
+    } })] });
+}
+
+// the helper programs attached to stations that are being removed: tick the ones to delete with them
+async function helperPicker(stationIds) {
+  const none = { el: null, names: () => [] };
+  if (!stationIds || !stationIds.length) return none;
+  let d;
+  try { d = await api("GET", "/api/processes", undefined, { quiet: true }); } catch (e) { return none; }
+  const mine = d.programs.filter((p) => p.kind === "helper" && stationIds.includes(p.station));
+  if (!mine.length) return none;
+  const boxes = mine.filter((p) => p.in_config).map((p) => ({ p, t: toggle(`${p.name} (${p.station_label || p.station})`, true) }));
+  const outside = mine.filter((p) => !p.in_config);
+  return {
+    el: h("div", { class: "card card-pad stack tight" }, h("b", null, "Helper programs of these stations"),
+      boxes.length ? h("p", { class: "small muted" }, "Ticked ones are deleted from the supervisor config too (stopped on Apply); unticked ones keep running, no longer attached.") : null,
+      boxes.map((b) => b.t.el),
+      outside.length ? h("p", { class: "small muted" }, `${outside.map((p) => p.name).join(", ")}: not in the mux's supervisor files, so ${outside.length === 1 ? "it is" : "they are"} only detached and keep running.`) : null),
+    names: () => boxes.filter((b) => b.t.box.checked).map((b) => b.p.name),
+  };
 }
 
 function offAirCard(list) {
@@ -1208,7 +1237,7 @@ async function stationDetail(root, id, tab) {
   setCrumbs({ label: "Stations", href: "#/stations" }, s.label || id);
   const tabs = [["service", "Service", "radio"], ["audio", "Subchannel", "layers"]];
   if (s.kind === "audio") tabs.push(["encoder", "Encoder & feed", "volume"]);
-  if (s.encoder && s.pad_program) tabs.push(["pad", "DLS & slides", "image"]);
+  if (s.encoder && s.pad_program) tabs.push(["pad", "DLS & slides", "image"], ["nowplaying", "Now playing", "play"]);
   if (s.service_uid && s.kind !== "data") tabs.push(["linking", "Linking", "link"]);
   tabs.push(["components", "Components", "braces"]);
   if (s.issues.length) tabs.push(["issues", `Issues (${s.issues.length})`, "alert"]);
@@ -1286,6 +1315,7 @@ async function stationDetail(root, id, tab) {
   }
   if (tab === "encoder") encoderTab(body, s, save, ro);
   if (tab === "pad") padTab(body, s, save, ro);
+  if (tab === "nowplaying") await nowPlayingTab(body, s);
   if (tab === "components") componentsTab(body, s, ro);
   if (tab === "issues") put(body, issueList(s.issues));
 
@@ -1427,7 +1457,7 @@ function padTab(body, s, save, ro) {
   const raw = toggle("Send slides as they are (--raw-slides, no recompression)", e.raw_slides, { disabled: ro });
   const erase = toggle("Delete slides after sending them once (--erase)", e.erase, { disabled: ro });
   const charset = sel(e.charset ?? "", [["", "UTF-8 / default"], ["0", "Complete EBU Latin (0)"], ["15", "UTF-8 (15)"]], { disabled: ro });
-  put(body, padContentCard(s, ro), h("div", { class: "card card-pad stack mt" }, h("h3", null, "Where odr-padenc reads them"),
+  put(body, padContentCard(s, ro), folderCard(s), h("div", { class: "card card-pad stack mt" }, h("h3", null, "Where odr-padenc reads them"),
     h("div", { class: "grid-2" }, field("Slide folder (--dir)", dir), field("Seconds per slide (--sleep)", sleep)),
     field("DLS text file(s) (--dls)", dls, { hint: "One per line. Several files rotate." }),
     h("div", { class: "grid-3" }, field("DL Plus label (--label)", label), field("Label insertion (--label-ins)", labelIns, { hint: "ms" }), field("Charset", charset)),
@@ -1435,6 +1465,36 @@ function padTab(body, s, save, ro) {
     h("p", { class: "small muted" }, "Anything that writes DLS text or slides for this station (now-playing scripts, slide updaters) writes into these paths. If the station is renumbered, they move with it and the impact report tells you."),
     footer2(ro, () => save({ pad: { slide_dir: dir.value, sleep: sleep.value, dls_files: dls.value.split("\n").map((x) => x.trim()).filter(Boolean), label: label.value, label_ins: labelIns.value,
       raw_slides: raw.box.checked, erase: erase.box.checked, charset: charset.value } }))));
+}
+
+// the station's folder (slides, DLS, stream title): named after the station rather than its P## slot,
+// so moving or renumbering subchannels never moves it; renaming it is a staged change
+function folderCard(s) {
+  const el = h("div", { class: "card card-pad stack mt" });
+  const base = `/api/stations/${encodeURIComponent(s.id)}/folder`;
+  const draw = (f) => {
+    if (!f.folder) return clear(el).remove();
+    const name = inp(f.name, { class: "mono grow", "data-nodirty": "1", maxlength: 48, style: "min-width: 160px" });
+    const go = async () => {
+      if (name.value.trim() === f.name) return;
+      if (!(await confirmDialog(h("div", { class: "stack tight" }, h("p", null, "Rename the folder to ", h("b", { class: "mono" }, name.value.trim()), "?"),
+        h("p", { class: "small muted" }, "odr-padenc and odr-audioenc are pointed at the new path in the draft; the folder itself moves when you Apply, and those programs restart. Scripts outside the manager that write into the old path need changing too.")), { okText: "Rename" }))) return;
+      try { draw(await api("POST", base, { name: name.value.trim() })); pokeStatus(); toast("Staged. Apply under Changes to move the folder.", "ok"); } catch (e) { /* toasted */ }
+    };
+    put(clear(el), h("div", { class: "row" }, h("h3", null, "Folder"), h("span", { class: "spacer" }), f.tagged ? h("span", { class: "chip amber" }, "named after its slot") : null),
+      h("p", { class: "small muted" }, "Slides, DLS text and the stream-title file live in ", h("span", { class: "mono" }, f.folder), ". ",
+        f.tagged ? `A folder named after the ${f.name} slot has to move whenever stations are renumbered; give it the station's name and it stays put.` : "Renumbering stations never moves it."),
+      isEditor() ? h("div", { class: "row" }, h("span", { class: "mono small muted nowrap", title: f.parent + "/" }, "…/" + f.parent.split("/").filter(Boolean).pop() + "/"), name,
+        f.suggest && f.suggest !== f.name ? btn(`Use "${f.suggest}"`, { cls: "ghost", onclick: () => { name.value = f.suggest; } }) : null,
+        btn("Rename", { cls: "primary", onclick: go })) : null,
+      f.tagged && isEditor() ? h("div", { class: "row" }, h("span", { class: "small muted grow" }, "Or do it for every station still in a P## folder at once (one change to review and Apply)."),
+        btn("Name all folders after their stations", { cls: "ghost", onclick: async () => {
+          if (!(await confirmDialog("Rename every P## station folder after its station? The paths change in the draft; the folders move and the encoders restart when you Apply.", { okText: "Rename all" }))) return;
+          try { const r = await api("POST", "/api/folders/name-all"); pokeStatus(); toast(`${r.renamed.length} folders staged. Apply under Changes.`, "ok"); draw(await api("GET", base)); } catch (e) { /* toasted */ }
+        } })) : null);
+  };
+  api("GET", base, undefined, { quiet: true }).then(draw).catch(() => el.remove());
+  return el;
 }
 
 // what the station sends now: the DLS text and the slides, written straight into its files
@@ -2519,6 +2579,7 @@ async function pageSettings(root) {
         toast("Saved.", "ok");
       } catch (e) { /* toasted */ }
     } })));
+  root.appendChild(h("div", { class: "mt" }, await slideFontsCard()));
   const m = location.hash.match(/#\/settings\/confirm\/(.+)$/);
   if (m) { try { await api("POST", "/api/network/confirm", { token: m[1] }); toast("New address confirmed.", "ok"); location.hash = "#/settings"; } catch (e) { /* toasted */ } }
 }
@@ -2844,7 +2905,7 @@ async function pageCuMap(root) {
 
 async function pageBackup(root) {
   setCrumbs("Backup & restore");
-  const keys = toggle("Include stream keys and passwords in URLs", false);
+  const keys = toggle("Include stream keys, passwords in URLs and now-playing input passwords", false);
   const users = toggle("Include users (with their password hashes)", false);
   const pad = toggle("Include DLS text files and slides", false);
   const warn = h("div");
@@ -2875,6 +2936,8 @@ async function pageBackup(root) {
       dynpty: r.dynpty ? toggle(`Dynamic PTY rules (${r.dynpty})`, true) : null,
       schedule: r.schedule ? toggle(`Scheduled changes (${r.schedule})`, true) : null,
       pad: r.pad ? toggle(`DLS files and slides (${r.pad})`, true) : null,
+      nowplaying: r.nowplaying ? toggle(`Now playing: inputs, designs, logos and carousels (${r.nowplaying} station${r.nowplaying === 1 ? "" : "s"})`, true) : null,
+      watchdog: r.watchdog ? toggle(`Processes: helper programs the watchdog looks after (${r.watchdog})`, true) : null,
       users: r.users ? toggle(`Users (${r.users}; ones that already exist here are left alone)`, false) : null,
       settings: r.settings ? toggle("Manager settings (paths, restart commands…: only if this is the same kind of server)", false) : null,
     };
@@ -2939,3 +3002,427 @@ function pageAccount(root) {
 }
 
 boot();
+
+
+/* ============================== processes ============================== */
+
+const PROC_KIND = { audio: "Audio encoder", pad: "PAD encoder", dmb: "DMB encoder", helper: "Helper", dabmux: "odr-dabmux", other: "Other" };
+
+async function pageProcesses(root) {
+  setCrumbs("Processes");
+  const d = await api("GET", "/api/processes");
+  const ed = isEditor();
+  const stName = (id) => (d.stations.find((s) => s.id === id) || {}).label || id;
+  const act = async (p, what) => {
+    if (what !== "start" && !(await confirmDialog(`${what === "stop" ? "Stop" : "Restart"} ${p.name}?${what === "stop" ? " The watchdog leaves a program that was stopped on purpose alone." : ""}`, { okText: what === "stop" ? "Stop" : "Restart", danger: true }))) return;
+    try { await api("POST", `/api/processes/${encodeURIComponent(p.name)}/${what}`); toast("Done.", "ok"); setTimeout(route, 800); } catch (e) { /* toasted */ }
+  };
+  const showLog = async (p) => {
+    try {
+      const r = await api("GET", `/api/processes/${encodeURIComponent(p.name)}/log`);
+      modal({ title: `${p.name}: log`, wide: true, body: h("div", { class: "code log" }, r.text || "(empty)") });
+    } catch (e) { /* toasted */ }
+  };
+  const stateChip = (p) => {
+    if (!p.state) return h("span", { class: "muted small" }, "?");
+    const cls = p.state === "RUNNING" ? "green" : ["STARTING", "BACKOFF", "NOT LOADED"].includes(p.state) ? "amber" : p.state === "STOPPED" ? "" : "red";
+    return h("span", { class: "chip " + cls }, p.state.toLowerCase());
+  };
+  const byKind = { station: [], other: [] };
+  d.programs.forEach((p) => (p.station || ["audio", "pad", "dmb", "dabmux"].includes(p.kind) ? byKind.station : byKind.other).push(p));
+  const row = (p) => h("tr", null,
+    h("td", null, h("b", { class: "mono small" }, p.name), h("div", { class: "small muted" }, PROC_KIND[p.kind] || p.kind,
+      p.station ? [" · ", h("a", { href: `#/stations/${encodeURIComponent(p.station)}/service` }, p.station_label || p.station)] : "",
+      p.config ? [" · ", h("span", { class: "mono" }, p.config.command)] : "")),
+    h("td", null, stateChip(p), h("div", { class: "small muted" }, p.state === "RUNNING" && p.start ? "up " + fmtDur(Date.now() / 1000 - p.start) : (p.description || ""))),
+    h("td", { class: "small" }, p.watched ? h("span", { class: "chip green" }, icon("heart"), "auto-restart") : h("span", { class: "muted" }, "not watched"),
+      p.retry ? h("div", { class: "small text-red" }, `${p.retry.attempts} attempt${p.retry.attempts === 1 ? "" : "s"}, next in ${p.retry.next_in}s`) : null),
+    h("td", { class: "nowrap" },
+      p.state ? iconBtn("file", "Log", () => showLog(p)) : null,
+      ed && p.state && p.state !== "NOT LOADED" ? (p.state === "RUNNING" ? iconBtn("refresh", "Restart", () => act(p, "restart")) : iconBtn("play", "Start", () => act(p, "start"))) : null,
+      ed && p.state === "RUNNING" && p.kind !== "dabmux" ? iconBtn("pause", "Stop", () => act(p, "stop")) : null,
+      ed && (p.kind === "helper" || p.kind === "other") ? iconBtn("edit", "Attach / edit", () => helperEditor(d, p)) : null,
+      ed && p.kind === "helper" && p.in_config ? iconBtn("trash", "Delete", async () => {
+        if (!(await confirmDialog(`Delete ${p.name} from ${p.config.file.split("/").pop()}? Staged as a change: supervisor stops it on Apply.`, { okText: "Delete", danger: true }))) return;
+        try { await api("DELETE", `/api/processes/${encodeURIComponent(p.name)}`); toast("Staged. Apply under Changes.", "ok"); pokeStatus(); route(); } catch (e) { /* toasted */ }
+      }) : null));
+  const table = (list) => h("div", { class: "table-wrap" }, h("table", null,
+    h("thead", null, h("tr", null, ["Program", "State", "Watchdog", ""].map((x) => h("th", null, x)))), h("tbody", null, list.map(row))));
+  // settings
+  const enabled = toggle("Restart encoders and watched helpers when supervisor gives up on them", d.settings.enabled, { disabled: !ed });
+  const nodata = inp(d.settings.nodata_secs, { type: "number", min: 0, max: 3600, disabled: !ed });
+  const saveSettings = async () => {
+    try { await api("PUT", "/api/processes/settings", { enabled: enabled.box.checked, nodata_secs: parseInt(nodata.value || "0") }); toast("Saved.", "ok"); } catch (e) { /* toasted */ }
+  };
+  put(root,
+    h("div", { class: "page-head" }, h("div", null, h("h1", null, "Processes"),
+      h("p", null, "The programs supervisor runs: each station's encoders, and helpers such as DL Plus or now-playing scripts. Attach a helper to its station so it is watched, shows up in the station's alerts, and can go when the station is removed.")),
+      h("span", { class: "spacer" }), ed ? btn("Add helper", { cls: "primary", icon: "plus", onclick: () => helperEditor(d, null) }) : null),
+    d.supervisor_error ? h("div", { class: "banner red" }, icon("alert"), `Cannot read supervisor: ${d.supervisor_error}`) : null,
+    h("div", { class: "card card-pad stack" }, h("h2", null, "Watchdog"),
+      enabled.el,
+      h("div", { class: "grid-2" }, field("Restart an audio encoder after no data for (s)", nodata, { hint: "When odr-dabmux has received nothing from a running encoder for this long (a stalled stream). 0 = off; 15 to 3600." })),
+      ed ? h("div", null, btn("Save", { cls: "ghost sm", onclick: saveSettings })) : null,
+      h("p", { class: "small muted" }, "supervisor's own autorestart gives up after a few quick failures (FATAL). The watchdog then tries again after 10 s, 30 s, 1, 2 and every 5 minutes. A program stopped on purpose (STOPPED) is left alone.")),
+    h("div", { class: "card mt" }, h("div", { class: "card-head" }, h("h2", null, "Stations")), table(byKind.station)),
+    byKind.other.length ? h("div", { class: "card mt" }, h("div", { class: "card-head" }, h("h2", null, "Other programs"),
+      h("span", { class: "small muted" }, "Not attached to a station. Attach one to watch it.")), table(byKind.other)) : null,
+    d.log.length ? h("details", { class: "advanced mt" }, h("summary", null, `Watchdog restarts (${d.log.length})`),
+      h("div", { class: "table-wrap" }, h("table", null, h("tbody", null, d.log.map((x) => h("tr", null,
+        h("td", { class: "nowrap small" }, x.text), h("td", { class: "mono small" }, x.name), h("td", { class: "small" }, x.why),
+        h("td", { class: "small " + (x.ok ? "muted" : "text-red") }, x.ok ? x.message : x.message))))))) : null);
+}
+
+// attach a program to a station / have it watched; for helpers in the mux's files (or a new one): its command too
+function helperEditor(d, p) {
+  const create = !p;
+  const cfg = (p && p.config) || {};
+  const editable = create || !!(p && p.in_config);
+  const name = inp(p ? p.name : "", { maxlength: 80, placeholder: "ghr-dlplus-encoder", disabled: !create, class: "mono" });
+  const station = sel(p ? p.station || "" : "", [["", "No station"], ...d.stations.map((s) => [s.id, `${s.label} · ${s.id}`])]);
+  const watch = toggle("Watch it: start it again when it stops", p ? p.watch : true);
+  const command = inp(cfg.command || "", { class: "mono", placeholder: "python3 run.py", disabled: !editable });
+  const dir = inp(cfg.directory || "", { class: "mono", placeholder: "/home/ryan/dab/np/ghr", disabled: !editable });
+  const user = inp(create ? d.default_user : cfg.user || "", { placeholder: "runs as root when empty", disabled: !editable });
+  const file = sel(d.files.find((f) => /misc/i.test(f)) || d.files[0] || "", d.files.map((f) => [f, f.split("/").pop()]));
+  const autostart = toggle("Start with supervisor", create ? true : cfg.autostart !== false, { disabled: !editable });
+  const body = h("div", { class: "stack" },
+    h("div", { class: "grid-2" }, field("Program name", name), field("Station", station, { hint: "Its alerts show on the station, and removing the station offers to remove it." })),
+    watch.el,
+    editable ? h("div", { class: "stack" }, h("h3", null, "Program"),
+      field("Command", command, { hint: "As in supervisor's command=. Write a literal % as %%." }),
+      h("div", { class: "grid-2" }, field("Directory", dir), field("User", user)),
+      create ? field("Supervisor file", file, { hint: "One of the mux's supervisor files. Staged: it starts when you Apply." }) : null,
+      autostart.el) :
+      h("p", { class: "small muted" }, "This program is not in the mux's supervisor files, so the manager only watches it; edit its command where it is defined."));
+  const m = modal({ title: create ? "Add a helper program" : p.name, body, wide: true,
+    foot: [btn("Cancel", { onclick: () => m.close() }), btn(create ? "Add" : "Save", { cls: "primary", onclick: async () => {
+      try {
+        if (create) {
+          await api("POST", "/api/processes", { name: name.value.trim(), station: station.value, watch: watch.box.checked, command: command.value,
+            directory: dir.value, user: user.value, file: file.value, autostart: autostart.box.checked });
+          toast("Staged. Apply under Changes to start it.", "ok"); pokeStatus();
+        } else {
+          if (editable && (command.value !== (cfg.command || "") || dir.value !== (cfg.directory || "") || user.value !== (cfg.user || "") || autostart.box.checked !== (cfg.autostart !== false))) {
+            await api("PUT", `/api/processes/${encodeURIComponent(p.name)}`, { command: command.value, directory: dir.value, user: user.value, autostart: autostart.box.checked });
+            toast("Staged. Apply under Changes.", "ok"); pokeStatus();
+          }
+          await api("PUT", `/api/processes/${encodeURIComponent(p.name)}/attach`, { station: station.value, watch: watch.box.checked });
+          if (!editable) toast("Saved.", "ok");
+        }
+        m.close(); route();
+      } catch (e) { /* toasted */ }
+    } })] });
+}
+
+/* ============================== now playing (per station) ============================== */
+
+const NP_URL_HINT = {
+  mairlist: ["http://studio:9300/playlist/0/content", "mAirList remote control: the playlist's content address."],
+  mremotelist: ["http://studio:8080/feed.json", "mRemoteList's JSON feed."],
+  azuracast: ["https://radio.example/api/nowplaying/station", "The public now-playing API (no login). /api/nowplaying lists every station: then set the short name."],
+  radioboss: ["http://studio:9001", "The Remote Control API address; the port defaults to 9001."],
+  json: ["https://example.org/now.json", "Any address that answers JSON. Map its values to the fields below."],
+  stream: ["", "Blank: the stream the encoder plays (its ICY title). When odr-audioenc writes the stream title to a file (--write-icy-text), that file is read instead."],
+};
+const NP_BLOCKS = [["{Artist}", "Artist"], ["{Title}", "Title"], ["{ARTIST}", "ARTIST"], ["{TITLE}", "TITLE"], ["{album}", "Album"], ["{year}", "Year"],
+  ["{station}", "Station"], ["{presenter}", "Presenter"], ["{next_song}", "Next song"], [" - ", "␣-␣"], [" by ", "␣by␣"], ["\"", "\""], ["[ by {Artist}]", "[ by Artist]"], ["Now playing: ", "Now playing:"]];
+const NP_PRESETS = ["[{artist} - ]{title}", "{Artist} - {Title}", "\"{Title}\" {Artist}", "\"{Title}\"[ by {Artist}]", "{Title}[ by {Artist}]", "Now playing: {Artist} - {Title}", "{ARTIST} - {TITLE}"];
+const NP_TAGS = [["", "Tag the selection as…"], ["42", "Phone (studio)"], ["41", "Phone (hotline)"], ["44", "SMS (studio)"], ["47", "Email (studio)"], ["46", "Email (hotline)"],
+  ["29", "Website"], ["39", "Programme homepage"], ["33", "Programme now"], ["36", "Presenter"], ["50", "Chat"], ["12", "News"]];
+
+const fileB64 = (f) => new Promise((ok, bad) => { const r = new FileReader(); r.onload = () => ok(String(r.result).split(",")[1]); r.onerror = bad; r.readAsDataURL(f); });
+
+function insertAtCursor(input, text) {
+  const a = input.selectionStart ?? input.value.length, b = input.selectionEnd ?? a;
+  input.value = input.value.slice(0, a) + text + input.value.slice(b);
+  input.focus(); input.setSelectionRange(a + text.length, a + text.length);
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+// A DLS template: the text, block chips that insert at the cursor, presets, and a live preview with DL+ tags.
+function dlsTemplateField(label, value, sid, { presets = NP_PRESETS, ro, hint } = {}) {
+  const input = inp(value, { class: "mono grow", disabled: ro });
+  const prev = h("div", { class: "np-preview small" });
+  const update = debounce(async () => {
+    try {
+      const r = await api("POST", `/api/stations/${encodeURIComponent(sid)}/nowplaying/dls-preview`, { template: input.value }, { quiet: true });
+      if (!r.ok) return put(clear(prev), h("span", { class: "err" }, r.error));
+      put(clear(prev), h("span", { class: "mono" }, r.text || "(empty)"), h("span", { class: "muted" }, ` · ${r.length}/128`),
+        r.tags.map((t) => h("span", { class: "chip tag" }, `${t.name}: ${t.text}`)));
+    } catch (e) { /* ignore */ }
+  }, 250);
+  input.addEventListener("input", update);
+  update();
+  const chips = ro ? null : h("div", { class: "np-chips" }, NP_BLOCKS.map(([t, l]) => h("button", { type: "button", class: "chip", title: t, onclick: () => insertAtCursor(input, t) }, l)));
+  const pre = ro || !presets ? null : sel("", [["", "Presets…"], ...presets.map((p) => [p, p])], { "data-nodirty": "1" });
+  if (pre) pre.addEventListener("change", () => { if (pre.value) { input.value = pre.value; input.dispatchEvent(new Event("input", { bubbles: true })); pre.value = ""; } });
+  return { el: field(label, h("div", { class: "stack tight" }, h("div", { class: "row np-tpl" }, input, pre), chips, prev),
+    { hint: hint || "Click blocks to add them. {Title} as written, {TITLE} in capitals; [ … ] is left out when its value is empty (no dangling \" by \" on jingles)." }), input };
+}
+
+async function nowPlayingTab(body, s) {
+  const sid = s.id, base = `/api/stations/${encodeURIComponent(sid)}/nowplaying`;
+  let d;
+  try { d = await api("GET", base); } catch (e) { return; }
+  const ro = !d.can_edit;
+  const c = JSON.parse(JSON.stringify(d.config));
+  const src = c.source, dls = c.dls, sl = c.slides;
+  const b = (obj, key, el, map = (v) => v) => bind(obj, key, el, map);
+  const num = (v) => (v === "" ? "" : Number(v));
+
+  // ---- status
+  const statusEl = h("div", { class: "card card-pad stack" });
+  const drawStatus = (st) => {
+    const on = st && st.on_air && st.on_air.current, nx = st && st.latest && st.latest.upcoming;
+    const pad = d.padenc;
+    put(clear(statusEl),
+      h("div", { class: "row" }, h("h3", null, "On air now"), h("span", { class: "spacer" }),
+        st ? h("span", { class: "small muted" }, st.last_poll ? `asked ${fmtAgo(st.last_poll)}` : "waiting for the first answer") : h("span", { class: "small muted" }, c.enabled ? "starting…" : "off"),
+        iconBtn("refresh", "Refresh", async () => { try { d.status = (await api("GET", base)).status; drawStatus(d.status); } catch (e) { /* toasted */ } })),
+      !c.enabled ? h("p", { class: "muted" }, "Now playing is off for this station. Turn it on below, choose where it reads from, and Save.") : null,
+      st && st.error ? h("div", { class: "banner amber" }, icon("alert"), st.error) : null,
+      on ? h("div", { class: "np-now" }, h("b", null, on.title || "—"), on.artist ? h("span", null, ` · ${on.artist}`) : null, on.category ? h("span", { class: "chip" }, on.category) : null,
+        on.remaining != null ? h("span", { class: "small muted" }, ` · ${Math.round(on.remaining)} s left at the playout`) : null) : (st && c.enabled ? h("p", { class: "muted" }, "Nothing playing (the fallback text is sent).") : null),
+      nx ? h("div", { class: "small" }, "Next: ", h("b", null, nx.title), nx.artist ? ` · ${nx.artist}` : "") : null,
+      st && st.dls ? h("div", { class: "small" }, "DLS: ", h("span", { class: "mono" }, st.dls)) : null,
+      st && st.pending ? h("div", { class: "small" }, "Early slide planned: ", h("b", null, st.pending.title), st.pending.send_at ? ` · handed in ${fmtIn(st.pending.send_at)}` : " · drawing…") : null,
+      st && st.early ? h("div", { class: "small" }, "Early slide out for ", h("b", null, st.early.title), ` · due on DAB air ${fmtIn(st.early.air_at)}`) : null,
+      (st && st.warnings || []).map((w) => h("div", { class: "banner amber small" }, icon("alert"), w)),
+      sl.enabled && c.enabled && !pad.ready_live ? h("div", { class: "banner blue" }, icon("info"),
+        pad.ready_draft ? "odr-padenc is set to read now-playing slides in the draft: Apply it under Changes."
+          : h("span", null, "Slides need odr-padenc to read the manager's slide folder (", h("span", { class: "mono" }, pad.np_dir || "—"), ", sending each slide as it arrives). DLS works without it.")) : null);
+  };
+  drawStatus(d.status);
+  const timer = setInterval(async () => {
+    if (!statusEl.isConnected) return clearInterval(timer);
+    if (!c.enabled) return;
+    try { const r = await api("GET", base, undefined, { quiet: true }); d.status = r.status; d.padenc = r.padenc; drawStatus(d.status); drawLog(d.status); } catch (e) { /* ignore */ }
+  }, 5000);
+
+  // ---- input
+  const enabled = toggle("Now playing on for this station", c.enabled, { disabled: ro }); b(c, "enabled", enabled.box);
+  const mode = sel(c.mode, [["source", "Ask a playout system or the stream"], ["url", "Ready-made slide and DLS from URLs"]], { disabled: ro }); b(c, "mode", mode);
+  const kind = sel(src.kind, [["", "Choose…"], ...Object.entries(d.kinds)], { disabled: ro }); b(src, "kind", kind);
+  const url = inp(src.url, { class: "mono", disabled: ro }); b(src, "url", url);
+  const user = inp(src.username, { disabled: ro, autocomplete: "off" }); b(src, "username", user);
+  const pw = inp("", { type: "password", disabled: ro, autocomplete: "new-password", placeholder: src.has_password ? "•••• (kept)" : "" }); b(src, "password", pw);
+  const station = inp(src.station, { disabled: ro }); b(src, "station", station);
+  const swap = toggle("Swap artist and title for items from outside AzuraCast's playlists (senders that write \"Title - Artist\")", src.swap_outside, { disabled: ro }); b(src, "swap_outside", swap.box);
+  const order = sel(src.order, [["artist_title", "Artist - Title"], ["title_artist", "Title - Artist"]], { disabled: ro }); b(src, "order", order);
+  const split = inp(src.split, { class: "mono", disabled: ro }); b(src, "split", split);
+  const crossfade = toggle("Count to the outro (the next track starts at RadioBOSS's outro point)", src.use_crossfade, { disabled: ro }); b(src, "use_crossfade", crossfade.box);
+  const poll = inp(src.poll, { type: "number", min: 2, max: 60, disabled: ro }); b(src, "poll", poll, num);
+  const grace = inp(src.grace, { type: "number", min: 0, max: 600, disabled: ro }); b(src, "grace", grace, num);
+  const delay = inp(c.delay, { type: "number", min: 0, max: 600, step: 0.1, disabled: ro }); b(c, "delay", delay, num);
+  const sep = inp(src.separator, { class: "mono", disabled: ro }); b(src, "separator", sep);
+  const words = (v) => v.split(",").map((x) => x.trim()).filter(Boolean);
+  const skip = inp((src.skip || []).join(", "), { disabled: ro }); skip.addEventListener("input", () => { src.skip = skip.value.trim() ? words(skip.value) : null; });
+  const music = inp((src.music || []).join(", "), { disabled: ro }); music.addEventListener("input", () => { src.music = music.value.trim() ? words(music.value) : null; });
+  const musicPl = inp((src.music_playlists || []).join(", "), { disabled: ro }); musicPl.addEventListener("input", () => { src.music_playlists = words(musicPl.value); });
+  src.fields = src.fields || {};
+  const jsonFields = h("div", { class: "grid-3" }, d.json_fields.map((k) => field(k, b(src.fields, k, inp(src.fields[k] || "", { class: "mono", disabled: ro, placeholder: k === "title" ? "now.title" : "" })))));
+  const urlSlide = inp(c.url.slide, { class: "mono", disabled: ro, placeholder: "https://example.org/now/slide.jpg" }); b(c.url, "slide", urlSlide);
+  const urlDls = inp(c.url.dls, { class: "mono", disabled: ro, placeholder: "https://example.org/now/dls.txt" }); b(c.url, "dls", urlDls);
+  const urlPoll = inp(c.url.poll, { type: "number", min: 2, max: 600, disabled: ro }); b(c.url, "poll", urlPoll, num);
+  const testOut = h("div", { class: "stack tight" });
+  const inputBox = h("div", { class: "stack" });
+  const drawInput = () => {
+    const k = src.kind, hint = NP_URL_HINT[k] || ["", ""];
+    url.placeholder = hint[0];
+    skip.placeholder = (d.default_skip[k] || []).join(", ") || "none";
+    music.placeholder = (d.default_music[k] || []).join(", ") || "everything counts as a song";
+    if (c.mode === "url") {
+      return put(clear(inputBox), h("p", { class: "small muted" }, "For a slide and DLS made elsewhere: the slide (JPEG/PNG, 320×240 ideally) is sent whenever it changes and passed through as it is when it already fits; the DLS file may carry odr-padenc's DL Plus parameters block."),
+        h("div", { class: "grid-2" }, field("Slide URL", urlSlide), field("DLS URL (ODR format)", urlDls)), h("div", { class: "grid-3" }, field("Check every (s)", urlPoll)));
+    }
+    put(clear(inputBox),
+      h("div", { class: "grid-2" }, field("Input", kind), k ? field(k === "stream" ? "Stream address" : "Address", url, { hint: hint[1] }) : h("div")),
+      ["mairlist", "mremotelist", "json"].includes(k) ? h("div", { class: "grid-2" }, field("User name", user, { hint: "If it asks for a login (Basic auth)." }), field("Password", pw)) : null,
+      k === "radioboss" ? h("div", { class: "grid-2" }, field("API password", pw), h("div")) : null,
+      k === "azuracast" ? h("div", { class: "grid-2" }, field("Station short name", station, { hint: "Only for the address that lists every station." }), field("Music playlists", musicPl, { hint: "Blank: everything not on the skip list is a song." })) : null,
+      k === "azuracast" ? swap.el : null,
+      k === "mremotelist" ? field("Channel", station, { hint: "Blank: the first running on-air channel. \"main\": the top level (mRemoteList's own estimate)." }) : null,
+      k === "radioboss" ? crossfade.el : null,
+      k === "stream" ? h("div", { class: "grid-2" }, field("The title is written", order), field("Split at", split)) : null,
+      k === "stream" && d.station.icy_file ? h("p", { class: "small muted" }, "Reads ", h("span", { class: "mono" }, d.station.icy_file), " (odr-audioenc writes the stream title there).") : null,
+      k === "json" ? h("details", { open: true }, h("summary", null, "Fields (dotted paths: now.artist, items.0.title)"), jsonFields) : null,
+      k ? h("details", null, h("summary", null, "More"), h("div", { class: "stack" },
+        h("div", { class: "grid-3" }, field("Ask every (s)", poll), field("Keep the last song through failures (s)", grace), field("Artist separator", sep, { hint: "\"A;B\" becomes \"A / B\"." })),
+        h("div", { class: "grid-2" }, field("Not songs (skipped as the next song)", skip, { hint: "Types or playlists, comma separated." }), field("Counts as music", music, { hint: "Categories shown as songs; others get the fallback text and the station slide." })))) : null);
+  };
+  kind.addEventListener("change", drawInput); mode.addEventListener("change", drawInput);
+  drawInput();
+  const testBtn = btn("Test", { icon: "play", onclick: async () => {
+    put(clear(testOut), h("span", { class: "muted small" }, "Asking…"));
+    try {
+      const r = await api("POST", `${base}/test`, c);
+      if (!r.ok) return put(clear(testOut), h("div", { class: "banner amber" }, icon("alert"), r.error));
+      if (c.mode === "url") return put(clear(testOut), h("pre", { class: "mono small" }, JSON.stringify(r, null, 1)));
+      const cur = r.record.current, nx = r.record.upcoming;
+      put(clear(testOut), h("div", { class: "banner green" }, icon("check"), `Answered in ${r.took} s. ${r.record.via || ""}${r.record.unsure ? ` (unsure: ${r.record.unsure})` : ""}`),
+        cur ? h("div", null, h("b", null, cur.title), cur.artist ? ` · ${cur.artist}` : "", ` · ${cur.category || "no category"} → ${r.music ? "a song" : "not a song"}`, cur.remaining != null ? ` · ${Math.round(cur.remaining)} s to the next item` : " · no countdown") : h("div", { class: "muted" }, "Nothing playing."),
+        nx ? h("div", { class: "small" }, "Next song: ", h("b", null, nx.title), nx.artist ? ` · ${nx.artist}` : "") : h("div", { class: "small muted" }, "No next song (slides then go out when the song starts, not early)."),
+        h("div", { class: "small" }, "DLS: ", h("span", { class: "mono" }, r.dls.text || "(empty)"), r.dls.tags.map((t) => h("span", { class: "chip tag" }, `${t.name}: ${t.text}`))));
+    } catch (e) { put(clear(testOut)); }
+  } });
+
+  // ---- DLS
+  const dlsOn = toggle("Write the DLS text", dls.enabled, { disabled: ro }); b(dls, "enabled", dlsOn.box);
+  const tpl = dlsTemplateField("Song text", dls.template, sid, { ro }); b(dls, "template", tpl.input);
+  const fb = dlsTemplateField("Between songs (and for jingles, ads…)", dls.fallback, sid, { ro, presets: ["{station}", "You're listening to {station}", "{station}[ with {presenter}]"], hint: "Also used when the input fails for longer than the grace period." }); b(dls, "fallback", fb.input);
+  const nonmusic = sel(dls.nonmusic, [["fallback", "Send the between-songs text"], ["show", "Send its title with the song text"]], { disabled: ro }); b(dls, "nonmusic", nonmusic);
+  const dlplus = toggle("DL Plus tags (artist and title as separate fields on receivers)", dls.dlplus, { disabled: ro }); b(dls, "dlplus", dlplus.box);
+  const npSecs = inp(dls.np_secs, { type: "number", min: 5, max: 600, disabled: ro }); b(dls, "np_secs", npSecs, num);
+  const msgSecs = inp(dls.msg_secs, { type: "number", min: 3, max: 120, disabled: ro }); b(dls, "msg_secs", msgSecs, num);
+  const cycleBox = h("div", { class: "stack tight" });
+  const drawCycle = () => {
+    put(clear(cycleBox), dls.cycle.map((m, i) => {
+      const t = inp(m, { class: "mono grow", disabled: ro, placeholder: "Call the studio on 01 234 5678" });
+      t.addEventListener("input", () => { dls.cycle[i] = t.value; });
+      const tag = sel("", NP_TAGS, { disabled: ro, "data-nodirty": "1" });
+      tag.addEventListener("change", () => {
+        if (!tag.value) return;
+        const a = t.selectionStart, z = t.selectionEnd;
+        if (a === z) { toast("Select the part to tag first (e.g. the phone number).", "error"); tag.value = ""; return; }
+        t.value = `${t.value.slice(0, a)}<tag${tag.value}>${t.value.slice(a, z)}</tag${tag.value}>${t.value.slice(z)}`;
+        dls.cycle[i] = t.value; tag.value = ""; t.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      return h("div", { class: "row np-cycle" }, t, tag, ro ? null : iconBtn("trash", "Remove", () => { dls.cycle.splice(i, 1); drawCycle(); }));
+    }), ro || dls.cycle.length >= 20 ? null : h("div", { class: "row" }, btn("Add a message", { icon: "plus", onclick: () => { dls.cycle.push(""); drawCycle(); } })));
+  };
+  drawCycle();
+
+  // ---- slides
+  const slOn = toggle("Send now-playing slides", sl.enabled, { disabled: ro }); b(sl, "enabled", slOn.box);
+  const early = toggle("Send the next song's slide early, so it lands as the song starts", sl.early, { disabled: ro }); b(sl, "early", early.box);
+  const itunes = toggle("Find covers on iTunes when the input has none (sends artist and title to Apple)", sl.itunes, { disabled: ro }); b(sl, "itunes", itunes.box);
+  const budget = inp(Math.round(sl.budget / 1000), { type: "number", min: 5, max: 50, disabled: ro }); budget.addEventListener("input", () => { sl.budget = Number(budget.value) * 1000; });
+  const interval = inp(sl.interval, { type: "number", min: 0, max: 600, disabled: ro }); b(sl, "interval", interval, num);
+  const colour = h("input", { type: "color", value: sl.colour || "#127b94", disabled: ro }); colour.addEventListener("input", () => { sl.colour = colour.value; drawLayouts(); });
+  const idleColour = h("input", { type: "color", value: sl.idle_colour || "#000000", disabled: ro }); b(sl, "idle_colour", idleColour);
+  const carouselOn = toggle("Show the carousel slides between now-playing slides", sl.carousel, { disabled: ro }); b(sl, "carousel", carouselOn.box);
+  const layoutsEl = h("div", { class: "np-layouts" });
+  const credit = h("div");
+  const drawLayouts = debounce(() => {
+    const stamp = Date.now();
+    put(clear(layoutsEl), d.layouts.map((l) => {
+      const q = new URLSearchParams({ layout: l.id, t: stamp });
+      if (sl.colour && (l.accent || l.options)) q.set("colour", sl.colour);
+      return h("button", { type: "button", class: "np-layout" + (sl.layout === l.id ? " on" : ""), disabled: ro, title: l.name, onclick: () => { sl.layout = l.id; drawLayouts(); } },
+        h("img", { src: `${base}/preview?${q}`, alt: l.name, loading: "lazy" }), h("span", { class: "small" }, l.name));
+    }));
+    const cur = d.layouts.find((l) => l.id === sl.layout);
+    put(clear(credit), cur && cur.credit ? h("div", { class: "banner blue small" }, icon("heart"), cur.credit.text, " · ", h("a", { href: cur.credit.url, target: "_blank", rel: "noopener noreferrer" }, cur.credit.url)) : null);
+  }, 150);
+  drawLayouts();
+  const picBox = h("div", { class: "np-pics" });
+  const drawPics = () => {
+    const pic = (name, label, hint) => {
+      const f = h("input", { type: "file", accept: "image/png,image/jpeg", class: "hidden" });
+      f.addEventListener("change", async () => {
+        if (!f.files[0]) return;
+        try { const r = await api("PUT", `${base}/assets/${name}`, { data: await fileB64(f.files[0]) }); d.assets = r.assets; drawPics(); drawLayouts(); toast("Saved.", "ok"); } catch (e) { /* toasted */ }
+      });
+      return h("figure", null, d.assets[name] ? h("img", { src: `${base}/assets/${name}?t=${Date.now()}`, alt: label }) : h("div", { class: "np-empty" }, "none"),
+        h("figcaption", { class: "stack tight" }, h("b", null, label), h("span", { class: "small muted" }, hint),
+          ro ? null : h("div", { class: "row tight" }, btn(d.assets[name] ? "Replace" : "Upload", { icon: "upload", onclick: () => f.click() }), f,
+            d.assets[name] ? iconBtn("trash", "Remove", async () => { try { const r = await api("DELETE", `${base}/assets/${name}`); d.assets = r.assets; drawPics(); drawLayouts(); } catch (e) { /* toasted */ } }) : null)));
+    };
+    put(clear(picBox), pic("logo", "Wide logo", "PNG with transparency works best."), pic("square", "Square logo", "For the bars and corners."),
+      pic("idle", "Between songs", "Optional: a 320×240 slide; else the wide logo on the background colour."));
+  };
+  drawPics();
+  const carEl = h("div", { class: "stack" });
+  const drawCarousel = () => {
+    const f = h("input", { type: "file", accept: "image/png,image/jpeg", multiple: true, class: "hidden" });
+    f.addEventListener("change", async () => {
+      for (const file of f.files) { try { d.carousel = (await api("POST", `${base}/carousel`, { name: file.name, data: await fileB64(file) })).carousel; } catch (e) { /* toasted */ } }
+      drawCarousel();
+    });
+    put(clear(carEl), h("div", { class: "row" }, h("b", null, "Carousel"), h("span", { class: "small muted" }, `${d.carousel.length} slide${d.carousel.length === 1 ? "" : "s"}: backgrounds, ads, promos…`), h("span", { class: "spacer" }),
+      ro ? null : btn("Add slides", { icon: "plus", onclick: () => f.click() }), f), carouselOn.el,
+      d.carousel.length ? h("div", { class: "slide-grid" }, d.carousel.map((x) => h("figure", null, h("img", { src: `${base}/carousel/${encodeURIComponent(x.name)}`, alt: x.name, loading: "lazy" }),
+        h("figcaption", { class: "row tight" }, h("span", { class: "ellipsis grow" }, x.name), h("span", { class: "small muted" }, fmtBytes(x.size)),
+          ro ? null : iconBtn("trash", "Remove", async () => { try { d.carousel = (await api("DELETE", `${base}/carousel/${encodeURIComponent(x.name)}`)).carousel; drawCarousel(); } catch (e) { /* toasted */ } }))))) : null,
+      h("p", { class: "small muted" }, "Turned in order with the now-playing slide between each. Resized to 320×240 and to the slide size when they are bigger."));
+  };
+  drawCarousel();
+  const padBox = h("div", { class: "stack" });
+  const drawPad = () => {
+    const p = d.padenc;
+    put(clear(padBox), h("div", { class: "row" }, h("b", null, "odr-padenc"), h("span", { class: "spacer" }),
+      p.ready_live ? h("span", { class: "chip green" }, "sending now-playing slides") : p.ready_draft ? h("span", { class: "chip amber" }, "set in the draft: Apply") : h("span", { class: "chip" }, "reads its own slide folder")),
+      h("p", { class: "small muted" }, "To time each slide, the manager gives odr-padenc one slide at a time in ", h("span", { class: "mono" }, p.np_dir || "—"),
+        " and odr-padenc sends it straight away (", h("span", { class: "mono" }, "--sleep 0 --erase"), "). This is a change to odr-padenc's settings, made in the draft: Apply it under Changes. The DLS text needs no change."),
+      !d.can_setup ? null : p.ready_draft
+        ? h("div", { class: "row" }, btn("Back to its own slide folder", { onclick: async () => {
+          if (!(await confirmDialog("Point odr-padenc back at the slide folder it had before (in the draft)?", { okText: "Change" }))) return;
+          try { Object.assign(d, await api("POST", `${base}/padenc`, { on: false })); pokeStatus(); drawPad(); toast("Staged. Apply under Changes.", "ok"); } catch (e) { /* toasted */ } } }))
+        : h("div", { class: "row" }, btn("Send now-playing slides with odr-padenc", { cls: "primary", onclick: async () => {
+          const imp = toggle(`Copy the slides now in ${p.dir || "its folder"} into the carousel`, true);
+          const ok = await new Promise((res) => {
+            const m = modal({ title: "Send now-playing slides", body: h("div", { class: "stack" }, h("p", null, "odr-padenc will read ", h("span", { class: "mono" }, p.np_dir), " and send each slide as it arrives. Its current slide folder is kept, and you can go back."), p.dir ? imp.el : null),
+              foot: [btn("Cancel", { cls: "ghost", onclick: () => { m.close(); res(false); } }), btn("Stage it", { cls: "primary", onclick: () => { m.close(); res(true); } })] });
+          });
+          if (!ok) return;
+          try { const r = await api("POST", `${base}/padenc`, { on: true, import_slides: !!p.dir && imp.box.checked }); Object.assign(d, r); pokeStatus(); drawPad(); drawCarousel();
+            toast(`Staged${r.copied && r.copied.length ? `; ${r.copied.length} slides copied to the carousel` : ""}. Apply under Changes.`, "ok"); } catch (e) { /* toasted */ } } })));
+  };
+  drawPad();
+
+  // ---- timing and log
+  const logEl = h("div", { class: "card card-pad stack" });
+  const drawLog = (st) => {
+    const t = d.timing;
+    put(clear(logEl), h("h3", null, "Timing and slide log"),
+      t ? h("p", { class: "small" }, `${t.frames_per_second} frames/s × ${t.xpad} X-PAD bytes, about ${t.slide_bytes_per_second} bytes/s left for slides after the DLS: a 20 kB slide takes ${t.example_20k} s (with 1 s slack) to reach receivers, so it is handed in that long before its song reaches DAB air.`)
+        : h("p", { class: "small muted" }, "This station's encoder has no PAD, so slide timing cannot be worked out."),
+      st && st.log && st.log.length ? h("table", { class: "small" }, h("tbody", null, st.log.map((e) => h("tr", null, h("td", { class: "muted nowrap" }, new Date(e.t * 1000).toLocaleTimeString()), h("td", null, h("span", { class: "chip" }, e.what)), h("td", null, e.msg)))))
+        : h("p", { class: "small muted" }, "Nothing yet. Every slide decision (sent, early, held, skipped, dropped) shows here."));
+  };
+  drawLog(d.status);
+
+  const save = ro ? null : async () => {
+    try { const r = await api("PUT", base, c); Object.assign(d, r); src.password = ""; pw.value = ""; pw.placeholder = r.config.source.has_password ? "•••• (kept)" : "";
+      c.enabled = r.config.enabled; drawStatus(r.status); toast("Saved. It runs at once: no Apply needed.", "ok"); } catch (e) { /* toasted */ }
+  };
+  const saveRow = save ? h("div", { class: "row" }, h("span", { class: "spacer" }), btn("Save", { cls: "primary", onclick: save })) : null;
+  put(body, h("div", { class: "stack" },
+    !d.have_pil ? h("div", { class: "banner amber" }, icon("alert"), "Slides need the Python imaging library: install python3-pil (or pip install Pillow) and restart the manager.") : null,
+    d.fonts_missing.length ? h("div", { class: "banner amber" }, icon("alert"), h("span", null, `${d.fonts_missing.map((f) => f.name).join(" and ")} not uploaded: most designs are drawn in Poppins until an admin uploads them under `, h("a", { href: "#/settings" }, "Settings › Slide fonts"), ".")) : null,
+    statusEl,
+    h("div", { class: "card card-pad stack" }, h("h3", null, "Where it comes from"), h("div", { class: "row wrap" }, enabled.el, h("span", { class: "spacer" }), mode), inputBox,
+      h("div", { class: "grid-3" }, field("Delay to DAB air (s)", delay, { hint: "From the playout to listeners: processing, the stream, the encoder. The text and slides change when the song is heard." })),
+      h("div", { class: "row" }, ro ? null : testBtn, h("span", { class: "spacer" })), testOut, saveRow),
+    h("div", { class: "card card-pad stack" }, h("h3", null, "DLS text"), dlsOn.el, tpl.el, fb.el, h("div", { class: "grid-2" }, field("Jingles, ads and other items", nonmusic), h("div", { class: "field" }, h("label", null, " "), dlplus.el)),
+      h("h3", null, "Messages in between"), h("p", { class: "small muted" }, "Shown in turn while a song plays (studio number, website, socials). Select part of a message and tag it, so receivers can offer to call or open it. A new song always shows straight away."),
+      cycleBox, h("div", { class: "grid-2" }, field("Show the song for (s)", npSecs), field("Show each message for (s)", msgSecs)),
+      d.station.dls_file ? h("p", { class: "small muted" }, "Written to ", h("span", { class: "mono" }, d.station.dls_file), ".") : h("div", { class: "banner amber" }, icon("alert"), "This station has no DLS file: set one under DLS & slides."), saveRow ? saveRow.cloneNode(true) : null),
+    h("div", { class: "card card-pad stack" }, h("h3", null, "Slides"), slOn.el, h("h4", null, "Design"), layoutsEl, credit,
+      h("div", { class: "grid-3" }, field("Colour", colour, { hint: "For the coloured designs." }), field("Background between songs", idleColour), field("Largest slide (kB)", budget, { hint: "Smaller slides reach receivers sooner. 50 kB is the most every receiver must take." })),
+      h("div", { class: "grid-3" }, field("Gap between repeats (s)", interval, { hint: "The current slide and the carousel are resent for receivers that tune in." })),
+      early.el, itunes.el, h("h4", null, "Pictures"), picBox, carEl, padBox),
+    logEl,
+    saveRow ? h("div", { class: "row" }, h("span", { class: "spacer" }), btn("Save", { cls: "primary", onclick: save })) : null));
+  // the cloned Save in the DLS card has no handler: give it one
+  body.querySelectorAll("button[data-save]").forEach((x) => { if (!x.onclick) x.onclick = save; });
+}
+
+async function slideFontsCard() {
+  const el = h("div", { class: "card card-pad stack" }, h("h3", null, "Slide fonts"));
+  const draw = (r) => {
+    put(clear(el), h("h3", null, "Slide fonts"),
+      h("p", { class: "small muted" }, "Most now-playing designs are drawn in Proxima Nova, a commercial font that cannot be shipped with the manager. Upload your licensed copies here; until then those designs use Poppins."),
+      !r.have_pil ? h("div", { class: "banner amber" }, icon("alert"), "Install python3-pil (or pip install Pillow) to draw slides.") : null,
+      h("table", null, h("tbody", null, r.slots.map((s) => {
+        const f = h("input", { type: "file", accept: ".ttf,.otf,font/ttf,font/otf", class: "hidden" });
+        f.addEventListener("change", async () => { if (!f.files[0]) return; try { draw(await api("PUT", `/api/slide-fonts/${s.file}`, { data: await fileB64(f.files[0]) })); toast("Font uploaded.", "ok"); } catch (e) { /* toasted */ } });
+        return h("tr", null, h("td", { class: "mono" }, s.file), h("td", null, s.name), h("td", null, s.uploaded ? h("span", { class: "chip green" }, "uploaded") : h("span", { class: "chip amber" }, "missing")),
+          h("td", { class: "right" }, S.user.role === "admin" ? h("div", { class: "row tight" }, btn(s.uploaded ? "Replace" : "Upload", { icon: "upload", onclick: () => f.click() }), f,
+            s.uploaded ? iconBtn("trash", "Remove", async () => { try { draw(await api("DELETE", `/api/slide-fonts/${s.file}`)); } catch (e) { /* toasted */ } }) : null) : null));
+      }))));
+  };
+  api("GET", "/api/slide-fonts").then(draw).catch(() => {});
+  return el;
+}

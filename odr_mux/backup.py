@@ -68,7 +68,9 @@ def _pad_files(project) -> List[Path]:
 
 
 def export(ws, cfg: dict, settings_keys, *, keys=False, users=False, pad=False,
-           dynpty: Optional[dict] = None, schedule: Optional[dict] = None, user_rows=None) -> bytes:
+           dynpty: Optional[dict] = None, schedule: Optional[dict] = None, user_rows=None,
+           nowplaying: Optional[dict] = None, nowplaying_dir: Optional[Path] = None,
+           watchdog: Optional[dict] = None) -> bytes:
     """The live setup as a zip (bytes). Stream keys are masked unless `keys`."""
     live = ws.live()
     root = Path(cfg['project_root'])
@@ -91,6 +93,22 @@ def export(ws, cfg: dict, settings_keys, *, keys=False, users=False, pad=False,
             z.writestr('state/dynpty.json', json.dumps(dynpty, indent=1))
         if schedule and schedule.get('events'):
             z.writestr('state/schedule.json', json.dumps({'events': schedule['events']}, indent=1))
+        if nowplaying:
+            confs = {}
+            for sid, c in nowplaying.items():
+                c = json.loads(json.dumps(c))
+                if not keys and isinstance(c.get('source'), dict) and c['source'].get('password'):
+                    c['source']['password'] = ''       # left out: the one on the target server is kept
+                confs[sid] = c
+            z.writestr('state/nowplaying.json', json.dumps(confs, indent=1))
+            # logos, the between-songs slide and the carousel (not the slide fonts: those are licensed)
+            if nowplaying_dir and Path(nowplaying_dir).is_dir():
+                base = Path(nowplaying_dir)
+                for f in sorted(base.rglob('*')):
+                    if f.is_file() and not f.name.startswith('.') and f.relative_to(base).parts[0] in nowplaying:
+                        z.write(str(f), 'state/nowplaying/' + str(PurePosixPath(*f.relative_to(base).parts)))
+        if watchdog and (watchdog.get('helpers') or watchdog.get('enabled') is False):
+            z.writestr('state/watchdog.json', json.dumps({k: watchdog.get(k) for k in ('enabled', 'nodata_secs', 'helpers')}, indent=1))
         z.writestr('state/settings.json', json.dumps({k: cfg.get(k) for k in settings_keys}, indent=1))
         if users and user_rows is not None:
             z.writestr('state/users.json', json.dumps(user_rows, indent=1))
@@ -163,7 +181,9 @@ class Archive:
                 'dynpty': len(self.json('state/dynpty.json') or {}),
                 'schedule': len(sched.get('events') or []),
                 'users': len(self.json('state/users.json') or []),
-                'pad': len(m.get('pad') or []), 'settings': 'state/settings.json' in self.names}
+                'pad': len(m.get('pad') or []), 'settings': 'state/settings.json' in self.names,
+                'nowplaying': len(self.json('state/nowplaying.json') or {}),
+                'watchdog': len((self.json('state/watchdog.json') or {}).get('helpers') or {})}
 
 
 # ------------------------------------------------------------------ restoring
@@ -300,3 +320,53 @@ def write_new(texts: dict, plan: dict) -> List[str]:
         atomic_write(p, t, mode=0o644)
         log.append(f'wrote {p}')
     return log
+
+
+def restore_nowplaying(arc: Archive, nowplaying) -> List[str]:
+    """Now-playing settings and pictures. A password left out of the backup keeps the one set here."""
+    import re
+    confs = arc.json('state/nowplaying.json') or {}
+    have = nowplaying.configs()
+    n = 0
+    for sid, c in confs.items():
+        if not isinstance(c, dict) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', str(sid)):
+            continue
+        src = c.get('source')
+        if isinstance(src, dict) and not src.get('password'):
+            src['password'] = ((have.get(sid) or {}).get('source') or {}).get('password', '')
+        nowplaying.put(str(sid), c)
+        n += 1
+    files = 0
+    base = Path(nowplaying.dir).resolve()
+    for name in sorted(arc.names):
+        if not name.startswith('state/nowplaying/') or name.endswith('/'):
+            continue
+        rel = PurePosixPath(name).relative_to('state/nowplaying')
+        if rel.parts[0] not in confs:
+            continue
+        dst = (base / Path(*rel.parts)).resolve()
+        if base not in dst.parents:
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        info = arc.z.getinfo(name)
+        if info.file_size > 8 * 1024 * 1024:
+            continue
+        dst.write_bytes(arc.z.read(name))
+        files += 1
+    for sid in confs:
+        nowplaying._invalidate(str(sid))
+    return [f'now playing restored ({n} station{"" if n == 1 else "s"}, {files} picture{"" if files == 1 else "s"})']
+
+
+def restore_watchdog(arc: Archive, wd) -> List[str]:
+    got = arc.json('state/watchdog.json') or {}
+    helpers = {str(k): v for k, v in (got.get('helpers') or {}).items() if isinstance(v, dict)}
+    with wd.lock:
+        d = wd.load()
+        d['helpers'] = helpers
+        if isinstance(got.get('enabled'), bool):
+            d['enabled'] = got['enabled']
+        if isinstance(got.get('nodata_secs'), (int, float)):
+            d['nodata_secs'] = got['nodata_secs']
+        wd._save(d)
+    return [f'process watchdog restored ({len(helpers)} helper program{"" if len(helpers) == 1 else "s"})']

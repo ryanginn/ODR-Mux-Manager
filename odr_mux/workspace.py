@@ -545,6 +545,13 @@ def run_fs_op(op: dict, undo_log: list) -> List[str]:
             p.mkdir(parents=True)
             undo_log.append({'op': 'rmdir', 'path': str(p)})
             log.append(f'created {p}')
+        if op.get('owner'):
+            # a folder a program writes to (odr-padenc deletes the slides it has sent)
+            try:
+                shutil.chown(p, user=op['owner'], group=op.get('group') or None)
+                log.append(f'{p} belongs to {op["owner"]}')
+            except (LookupError, PermissionError, OSError) as e:
+                log.append(f'could not give {p} to {op["owner"]}: {e}')
     elif kind == 'touch':
         p = Path(op['path'])
         if not p.exists():

@@ -360,7 +360,7 @@ def create_encoders(p: Project, st_label: str, ptag: str, port: int, enc: dict, 
     while f'odr-audioencoder-{n}' in names or f'odr-padencoder-{n}' in names:
         n = f'{base}{i}'
         i += 1
-    mot = mot_root(p) / ptag
+    mot = mot_root(p) / (pad.get('folder') or new_folder(p, st_label))
     f = encoder_file(p)
     fs = [{'op': 'mkdir', 'path': str(mot / 'slide')},
           {'op': 'touch', 'path': str(mot / 'INFO.dls')}]
@@ -912,3 +912,205 @@ def remove_off_air(p: Project, key: str, stamp: str = '') -> dict:
     fs: List[dict] = []
     renumber._remove_station(p, st, fs, stamp or time.strftime('%Y%m%d-%H%M%S'))
     return {'id': key, 'label': st['label'], 'fs': fs}
+
+
+# ---------------------------------------------------------------- helper programs
+_PROG_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.\-]{0,79}$')
+
+
+def helper_programs(p: Project) -> List[dict]:
+    """Programs in the mux's supervisor files that are not a station's encoder."""
+    enc = set()
+    for s in p.stations():
+        enc.update(x for x in (s['audio_program'], s['pad_program'], s.get('dmb_program')) if x)
+    dm = p.dabmux_program()
+    if dm is not None:
+        enc.add(dm.program)
+    out = []
+    for f in p.sups.values():
+        for sec in f.programs():
+            if sec.program in enc:
+                continue
+            out.append({'name': sec.program, 'file': str(f.path), 'command': sec.get('command') or '',
+                        'directory': sec.get('directory') or '', 'user': sec.get('user') or '',
+                        'autostart': (sec.get('autostart') or 'true').lower() != 'false'})
+    return out
+
+
+def save_helper(p: Project, name: str, data: dict, create: bool) -> dict:
+    """Create (in `data['file']`) or change a helper program: command, directory, user, autostart."""
+    from .supervisor_conf import sup_bad_percent
+    name = str(name or '').strip()
+    if not _PROG_NAME.match(name):
+        raise OpError('Program name: letters, digits, - _ and . (up to 80).')
+    command = ' '.join(str(data.get('command') or '').split('\n')).strip()
+    if not command:
+        raise OpError('Give the command to run.')
+    if sup_bad_percent(command):
+        raise OpError('A % in the command must be written %% for supervisor.')
+    directory = str(data.get('directory') or '').strip()
+    if directory and not directory.startswith('/'):
+        raise OpError('The directory must be an absolute path (starting with /).')
+    user = str(data.get('user') or '').strip()
+    if user and not re.match(r'^[a-z_][a-z0-9_.\-]{0,31}$', user):
+        raise OpError('Not a valid user name.')
+    sec = p.program(name)
+    if create:
+        if sec is not None:
+            raise OpError(f'A program called {name} already exists.')
+        path = str(data.get('file') or '')
+        f = p.sups.get(path)
+        if f is None:
+            raise OpError('Choose one of the mux\'s supervisor files.')
+        # log next to the other programs of that file (else supervisor's usual folder)
+        logdir = '/var/log/supervisor'
+        for other in f.programs():
+            lf = other.get('stdout_logfile') or other.get('stderr_logfile') or ''
+            if lf.startswith('/') and '%(' not in lf:
+                logdir = str(Path(lf).parent)
+                break
+        entries = {'command': command}
+        if directory:
+            entries['directory'] = directory
+        entries.update({'autostart': 'true' if data.get('autostart', True) else 'false', 'autorestart': 'true',
+                        'priority': '20', 'redirect_stderr': 'true',
+                        'stdout_logfile': f'{logdir}/{name}.log',
+                        'stdout_logfile_maxbytes': '2097152', 'stdout_logfile_backups': '2'})
+        if user:
+            entries.update(user=user, group=user)
+        f.add_program(name, entries)
+    else:
+        if sec is None:
+            raise OpError(f'{name} is not in the mux\'s supervisor files, so it cannot be edited here.')
+        sec.set('command', command)
+        for k, v in (('directory', directory), ('user', user)):
+            if v:
+                sec.set(k, v)
+            elif sec.entry(k) is not None:
+                sec.entries.remove(sec.entry(k))
+        if 'autostart' in data:
+            sec.set('autostart', 'true' if data.get('autostart') else 'false')
+    return {'name': name}
+
+
+def remove_programs(p: Project, names: List[str]) -> dict:
+    """Delete helper programs from the mux's supervisor files; supervisor stops them on Apply."""
+    enc = set()
+    for s in p.stations():
+        enc.update(x for x in (s['audio_program'], s['pad_program'], s.get('dmb_program')) if x)
+    dm = p.dabmux_program()
+    if dm is not None:
+        enc.add(dm.program)
+    fs = []
+    for name in names:
+        if name in enc:
+            raise OpError(f'{name} is a station\'s encoder: remove the station instead.')
+        sec = p.program(name)
+        if sec is None:
+            continue                        # not in the mux's files: nothing to remove here
+        sec.file.remove_section(sec)
+        fs.append({'op': 'stop_program', 'name': name})
+    return {'fs': fs, 'removed': [f['name'] for f in fs]}
+
+
+# ------------------------------------------------------------------ now playing
+def nowplaying_pad(p: Project, sid: str, on: bool, before: Optional[dict] = None) -> dict:
+    """Point a station's odr-padenc at the manager's now-playing slide folder (``--dir <MOT>/np-slides
+    --sleep 0 --erase``), or back to what it had before. Returns {'fs', 'before'}."""
+    st = p.station(sid)
+    if not st or not st.get('pad_program'):
+        raise ValueError('This station has no odr-padenc to send slides with.')
+    enc = st['encoder'] or {}
+    if not enc.get('mot_dir'):
+        raise ValueError('This station has no MOT folder (set a slide folder or DLS file first).')
+    np_dir = str(Path(enc['mot_dir']) / 'np-slides')
+    prog = p.program(st['pad_program'])
+    if on:
+        was = {'slide_dir': enc.get('slide_dir'), 'sleep': enc.get('sleep'), 'erase': bool(enc.get('erase'))}
+        update_encoder(p, st, {}, {'slide_dir': np_dir, 'sleep': 0, 'erase': True})
+        op = {'op': 'mkdir', 'path': np_dir}
+        if prog is not None and prog.get('user'):
+            op['owner'] = prog.get('user')
+            if prog.get('group'):
+                op['group'] = prog.get('group')
+        return {'fs': [op], 'before': was if (enc.get('slide_dir') or '').rstrip('/') != np_dir else before}
+    b = before or {}
+    update_encoder(p, st, {}, {'slide_dir': b.get('slide_dir') or str(Path(enc['mot_dir']) / 'slide'),
+                               'sleep': b.get('sleep') if b.get('sleep') is not None else 20,
+                               'erase': bool(b.get('erase'))})
+    return {'fs': [], 'before': None}
+
+
+# ------------------------------------------------------------------ station folders
+FOLDER_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$')
+_PTAG_FOLDER = re.compile(r'^P\d+$')
+
+
+def folder_name(label: str) -> str:
+    """A folder name from a station name: "Radio Nova 80s" -> "radio-nova-80s"."""
+    import unicodedata
+    plain = unicodedata.normalize('NFKD', label or '').encode('ascii', 'ignore').decode()
+    s = re.sub(r'[^a-z0-9]+', '-', plain.lower()).strip('-')[:40].strip('-')
+    return s or 'station'
+
+
+def used_folders(p: Project, but: Optional[str] = None) -> set:
+    names = set()
+    for st in p.stations():
+        md = (st.get('encoder') or {}).get('mot_dir') or st.get('mot_dir')
+        if md and st['id'] != but:
+            names.add(Path(md).name.lower())
+    return names
+
+
+def new_folder(p: Project, label: str) -> str:
+    """A free folder name for a new station, from its name (radio-nova, radio-nova-2, ...)."""
+    base = folder_name(label)
+    root = mot_root(p)
+    used = used_folders(p)
+    n, i = base, 2
+    while n.lower() in used or (root / n).exists():
+        n = f'{base}-{i}'
+        i += 1
+    return n
+
+
+def _swap_prefix(val: str, old: str, new: str) -> str:
+    """Replace the folder ``old`` with ``new`` wherever a path inside ``val`` starts with it."""
+    rx = re.compile(re.escape(old.rstrip('/')) + r'(?=/|$|\s|")')
+    return rx.sub(new.rstrip('/'), val)
+
+
+def rename_folder(p: Project, sid: str, name: str, check_disk: bool = True) -> dict:
+    """Give a station's MOT folder (slides, DLS, stream-title file) a new name in the same parent folder,
+    e.g. mot/P05 -> mot/radio-nova. Rewrites every path in its odr-padenc and odr-audioenc programs.
+    Returns {'fs', 'old', 'new'}."""
+    st = p.station(sid)
+    if not st:
+        raise ValueError('No such station.')
+    md = (st.get('encoder') or {}).get('mot_dir') or st.get('mot_dir')
+    if not md:
+        raise ValueError('This station has no MOT folder (no slide folder or DLS file).')
+    name = (name or '').strip()
+    if not FOLDER_RE.match(name):
+        raise ValueError('Use letters, digits, dots, dashes and underscores (up to 48), starting with a letter or digit.')
+    old = Path(md.rstrip('/'))
+    new = old.parent / name
+    if new == old:
+        raise ValueError('That is already its folder name.')
+    if name.lower() in used_folders(p, but=sid):
+        raise ValueError(f'Another station already uses {name}.')
+    if check_disk and new.exists():
+        raise ValueError(f'{new} already exists.')
+    changed = False
+    for prog_name in (st.get('pad_program'), st.get('audio_program')):
+        prog = p.program(prog_name) if prog_name else None
+        if prog is None:
+            continue
+        argv = [_swap_prefix(x, str(old), str(new)) for x in prog.argv]
+        if argv != prog.argv:
+            prog.argv = argv
+            changed = True
+    if not changed:
+        raise ValueError('None of its programs use that folder, so there is nothing to rename.')
+    return {'fs': [{'op': 'move_many', 'moves': [{'from': str(old), 'to': str(new)}]}], 'old': str(old), 'new': str(new)}

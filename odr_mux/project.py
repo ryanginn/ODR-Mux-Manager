@@ -412,6 +412,7 @@ class Project:
                 'label_ins': p.get('label-ins'),
                 'raw_slides': p.has('raw-slides'),
                 'erase': p.has('erase'),
+                'raw_dls': p.has('raw-dls'),
                 'charset': p.get('charset'),
                 'item_state': p.get('item-state'),
             })
@@ -419,7 +420,7 @@ class Project:
             sd = p.get('dir')
             if sd:
                 sp = Path(sd.rstrip('/'))
-                md = str(sp.parent if sp.name in ('slide', 'slides', 'sls') else sp)
+                md = str(sp.parent if sp.name in ('slide', 'slides', 'sls', 'np-slides') else sp)
             elif dls:
                 md = str(Path(dls[0]).parent)
             d['mot_dir'] = md

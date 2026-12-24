@@ -576,8 +576,16 @@ def station_share(sid):
 @bp.delete('/api/stations/<sid>/offair')
 @require('editor')
 def station_remove_offair(sid):
-    """Remove an off-air (or sharing) station for good."""
-    _edit(lambda p: ops.remove_off_air(p, sid), f'station {sid}: remove (off air)')
+    """Remove an off-air (or sharing) station for good, and the helper programs chosen with it."""
+    helpers = _helpers_to_remove([sid], (json_body() if request.data else {}).get('remove_helpers'))
+
+    def fn(p):
+        res = ops.remove_off_air(p, sid)
+        if helpers:
+            res['fs'] = res['fs'] + ops.remove_programs(p, helpers)['fs']
+        return res
+    _edit(fn, f'station {sid}: remove (off air)' + (f' with {", ".join(helpers)}' if helpers else ''))
+    _unlink_removed([sid], helpers)
     return jsonify(ok=True)
 
 
@@ -634,6 +642,10 @@ def put_station(sid):
     _station_edit(sid, fn, f'edit station {sid}')
     if new != sid and dyn():
         dyn().rename(sid, new)
+    if new != sid and wdog():
+        wdog().rename_station(sid, new)
+    if new != sid and current_app.config.get('NOWPLAYING'):
+        current_app.config['NOWPLAYING'].rename(sid, new)
     return get_station(new)
 
 
@@ -1093,9 +1105,37 @@ def stations_plan():
 def stations_reorder():
     data = json_body()
     rm = data.get('remove') or []
-    res = _edit(lambda p: renumber.apply(p, data.get('order') or [], rm, data.get('mode', 'keep')),
-                ('remove ' + ', '.join(rm) + ' and ' if rm else '') + f'reorder ({data.get("mode", "renumber")})')
+    helpers = _helpers_to_remove(rm, data.get('remove_helpers'))
+
+    def fn(p):
+        res = renumber.apply(p, data.get('order') or [], rm, data.get('mode', 'keep'))
+        if helpers:
+            res['fs'] = list(res.get('fs') or []) + ops.remove_programs(p, helpers)['fs']
+        return res
+    res = _edit(fn, ('remove ' + ', '.join(rm + helpers) + ' and ' if rm else '') + f'reorder ({data.get("mode", "renumber")})')
+    _unlink_removed(rm, helpers)
     return jsonify(ok=True, plan=res)
+
+
+def _helpers_to_remove(stations, names) -> list:
+    """The helper programs of `stations` the user chose to delete along with them."""
+    if not names or not wdog():
+        return []
+    mine = set()
+    for s in stations:
+        mine.update(wdog().helpers_of(s))
+    return [n for n in names if isinstance(n, str) and n in mine]
+
+
+def _unlink_removed(stations, deleted):
+    """After stations are removed: forget their deleted helpers, and detach the ones kept."""
+    if not wdog():
+        return
+    wdog().forget(deleted)
+    for s in stations:
+        for n in wdog().helpers_of(s):
+            h = wdog().helpers().get(n) or {}
+            wdog().set_helper(n, None, bool(h.get('watch')))
 
 
 @bp.post('/api/stations/<sid>/components')
@@ -1303,14 +1343,19 @@ def get_attached(sid):
 @require('editor')
 def delete_station(sid):
     """Remove a single station *without* renumbering others (data services, DMB)."""
+    helpers = _helpers_to_remove([sid], (json_body() if request.data else {}).get('remove_helpers'))
+
     def fn(p):
         s = p.station(sid)
         if not s:
             raise ops.OpError('Station not found.')
         fs = []
         renumber._remove_station(p, s, fs, time.strftime('%Y%m%d-%H%M%S'))
+        if helpers:
+            fs += ops.remove_programs(p, helpers)['fs']
         return fs
     _station_edit(sid, fn, f'remove {sid}')
+    _unlink_removed([sid], helpers)
     return jsonify(ok=True)
 
 
@@ -1475,8 +1520,12 @@ def rollback(bid):
 
 
 # ===================================================================== whole-setup backup
+def _np():
+    return current_app.config.get('NOWPLAYING')
+
+
 RESTORE_MAX = 64 * 1024 * 1024
-RESTORE_PARTS = ('config', 'dynpty', 'schedule', 'settings', 'users', 'pad')
+RESTORE_PARTS = ('config', 'dynpty', 'schedule', 'settings', 'users', 'pad', 'nowplaying', 'watchdog')
 
 
 def _upload_path():
@@ -1503,7 +1552,9 @@ def setup_backup_export():
     data = backup.export(ws(), cfg(), SETTING_KEYS, keys=flag('keys'), users=flag('users'), pad=flag('pad'),
                          dynpty=dyn().configs() if dyn() else None,
                          schedule=sch.load() if sch else None,
-                         user_rows=_user_rows_export() if flag('users') else None)
+                         user_rows=_user_rows_export() if flag('users') else None,
+                         nowplaying=_np().configs() if _np() else None, nowplaying_dir=_np().dir if _np() else None,
+                         watchdog=wdog().load() if wdog() else None)
     label = re.sub(r'[^A-Za-z0-9_-]+', '-', ws().live().ensemble().get('label') or 'mux').strip('-') or 'mux'
     name = f'odr-mux-manager-{label}-{time.strftime("%Y%m%d-%H%M")}.zip'
     audit('setup.export', name, {k: flag(k) for k in ('keys', 'users', 'pad')})
@@ -1613,6 +1664,10 @@ def setup_backup_restore():
                                  'for the encoders to run')
         if parts['pad']:
             log += backup.restore_pad(arc, root)
+        if parts['nowplaying'] and _np():
+            log += backup.restore_nowplaying(arc, _np())
+        if parts['watchdog'] and wdog():
+            log += backup.restore_watchdog(arc, wdog())
         if parts['dynpty'] and dyn():
             conf = arc.json('state/dynpty.json') or {}
             dp = dyn()
@@ -2122,3 +2177,171 @@ def dabmux_restart():
         raise ApiError(f'Restart failed: {e}')
     audit('dabmux.restart')
     return jsonify(ok=True, log=log)
+
+
+# ===================================================================== processes (watchdog)
+def wdog():
+    return current_app.config.get('WATCHDOG')
+
+
+def _need_wdog():
+    if not wdog():
+        raise ApiError('The watchdog is not available.')
+    return wdog()
+
+
+@bp.get('/api/processes')
+@require('viewer')
+def get_processes():
+    """Every supervisor program, what it belongs to, and whether the watchdog looks after it."""
+    _need_project()
+    w = _need_wdog()
+    live, draft = ws().live(), ws().draft()
+    stations = live.stations()
+    labels = {s['id']: s['label'] for s in draft.stations()}
+    labels.update({s['id']: s['label'] for s in stations})
+    for o in ops.offair_stations(draft) + ops.shared_stations(draft):
+        labels.setdefault(o['id'], o['label'])
+    watched = w.watched(stations)
+    helpers = w.helpers()
+    in_files = {h['name']: h for h in ops.helper_programs(draft)}
+    live_files = {h['name'] for h in ops.helper_programs(live)}
+    enc = {}
+    for s in draft.stations():
+        for k in ('audio_program', 'pad_program', 'dmb_program'):
+            if s.get(k):
+                enc[s[k]] = (s['id'], k.split('_')[0])
+    try:
+        procs, err = ws().supervisor().processes(), None
+    except Exception as e:
+        procs, err = {}, str(e)[:300]
+    dp = draft.dabmux_program()
+    dabmux = dp.program if dp is not None else None
+    retry = w.status(procs)
+    names = sorted(set(procs) | set(in_files) | set(enc) | set(helpers))
+    rows = []
+    for n in names:
+        pi = procs.get(n)
+        st_id, kind = enc.get(n, (None, None))
+        h = helpers.get(n) or {}
+        if kind is None:
+            st_id = h.get('station')
+            kind = 'dabmux' if n == dabmux else 'helper' if (h or n in in_files) else 'other'
+        conf = in_files.get(n)
+        rows.append({
+            'name': n, 'kind': kind, 'station': st_id, 'station_label': labels.get(st_id) if st_id else None,
+            'state': pi['statename'] if pi else ('NOT LOADED' if not err else None),
+            'description': pi.get('description') if pi else ('added; goes live with Apply' if conf and n not in live_files else ''),
+            'start': pi.get('start') if pi else None,
+            'watched': n in watched or (kind in ('audio', 'pad', 'dmb')), 'watch': bool(h.get('watch')),
+            'in_config': conf is not None,
+            'config': {**conf, 'command': mask(conf['command'])} if conf else None,
+            'retry': retry.get(n)})
+    st_list = [{'id': s['id'], 'label': s['label']} for s in draft.stations()]
+    st_list += [{'id': o['id'], 'label': o['label'] + ' (off air)'} for o in ops.offair_stations(draft)]
+    d = w.load()
+    return jsonify(programs=rows, supervisor_error=err, stations=st_list,
+                   files=list(draft.sups.keys()), default_user=draft.settings.get('encoder_user') or '',
+                   settings={'enabled': d['enabled'], 'nodata_secs': d['nodata_secs']}, log=d['log'][:60])
+
+
+@bp.put('/api/processes/settings')
+@require('editor')
+def put_process_settings():
+    data = json_body()
+    try:
+        res = _need_wdog().settings(enabled=data.get('enabled'), nodata_secs=data.get('nodata_secs'))
+    except (TypeError, ValueError) as e:
+        raise ApiError(str(e) or 'Invalid value.')
+    audit('watchdog.settings', json.dumps(res))
+    return jsonify(res)
+
+
+def _proc_name(name):
+    if not re.match(r'^[A-Za-z0-9][A-Za-z0-9_.:\-]{0,120}$', name or ''):
+        raise ApiError('Invalid program name.')
+    return name
+
+
+@bp.put('/api/processes/<name>/attach')
+@require('editor')
+def attach_process(name):
+    """Attach a program to a station and/or let the watchdog restart it."""
+    _proc_name(name)
+    data = json_body()
+    station = str(data.get('station') or '') or None
+    if station and station not in {s['id'] for s in ws().draft().stations()} and not ops.is_off_air(ws().draft(), station):
+        raise ApiError('Unknown station.')
+    _need_wdog().set_helper(name, station, bool(data.get('watch')))
+    audit('watchdog.attach', f'{name} station={station} watch={bool(data.get("watch"))}')
+    return jsonify(ok=True)
+
+
+@bp.post('/api/processes/<name>/<action>')
+@require('editor')
+def process_action(name, action):
+    _proc_name(name)
+    if action not in ('start', 'stop', 'restart'):
+        raise ApiError('Unknown action.', 404)
+    try:
+        getattr(ws().supervisor(), action)(name)
+    except Exception as e:
+        raise ApiError(f'{action.capitalize()} failed: {e}', 502)
+    audit(f'process.{action}', name)
+    return jsonify(ok=True)
+
+
+@bp.get('/api/processes/<name>/log')
+@require('viewer')
+def process_log(name):
+    _proc_name(name)
+    try:
+        text = ws().supervisor().tail(name, 12000)
+    except Exception as e:
+        raise ApiError(f'Cannot read the log from supervisor: {e}', 502)
+    return jsonify(text=mask(text))
+
+
+def _helper_body(name):
+    data = json_body()
+    prev = next((h for h in ops.helper_programs(ws().draft()) if h['name'] == name), None)
+    if prev and data.get('command'):
+        data['command'] = unmask(str(data['command']), prev['command'])
+    return data
+
+
+@bp.post('/api/processes')
+@require('editor')
+def create_process():
+    """Add a helper program to one of the mux's supervisor files (staged; it starts on Apply)."""
+    data = json_body()
+    name = str(data.get('name') or '').strip()
+    _edit(lambda p: ops.save_helper(p, name, data, create=True), f'add program {name}')
+    if data.get('station') or data.get('watch', True):
+        _need_wdog().set_helper(name, str(data.get('station') or '') or None, bool(data.get('watch', True)))
+    return jsonify(ok=True)
+
+
+@bp.put('/api/processes/<name>')
+@require('editor')
+def update_process(name):
+    _proc_name(name)
+    data = _helper_body(name)
+    _edit(lambda p: ops.save_helper(p, name, data, create=False), f'change program {name}')
+    return jsonify(ok=True)
+
+
+@bp.delete('/api/processes/<name>')
+@require('editor')
+def delete_process(name):
+    """Delete a helper program from the mux's supervisor files (staged; stopped on Apply)."""
+    _proc_name(name)
+    res = _edit(lambda p: ops.remove_programs(p, [name]), f'remove program {name}')
+    if not res['removed']:
+        raise ApiError(f'{name} is not in the mux\'s supervisor files.')
+    if wdog():
+        wdog().forget([name])
+    return jsonify(ok=True)
+
+
+from . import nowplaying_api  # noqa: E402,F401  (registers its routes on bp)
