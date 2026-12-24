@@ -1559,3 +1559,19 @@ def test_new_stations_get_a_named_folder_that_can_be_renamed(tmp_path):
         ops.rename_folder(p, '2491', 'radio-nova-80s', check_disk=False)   # taken by the new station
     with pytest.raises(ValueError):
         ops.rename_folder(p, '2491', '../etc', check_disk=False)
+
+
+def test_removing_a_station_in_keep_mode_moves_nobody_else():
+    p = Project.load(MP2)
+    ids = [s['id'] for s in p.stations() if s['kind'] in ('audio', 'dmb')]
+    before = {s['id']: (s['subchannel_uid'], s['port'], s['ptag']) for s in p.stations()}
+    pl = renumber.plan(p, ids, remove=[ids[1]], mode='keep')
+    assert not [s for s in pl['stations'] if s['moved'] or s['changes']]      # nothing to list but the removal
+    assert [i['label'] for i in pl['impact']] == [pl['removed'][0]['label']]
+    # a real move among the rest still shows
+    order = [ids[0], ids[3], ids[2]] + ids[4:]
+    moved = {s['id'] for s in renumber.plan(p, order, remove=[ids[1]], mode='keep')['stations'] if s['moved']}
+    assert moved == {ids[2], ids[3]}
+    renumber.apply(p, ids, remove=[ids[1]], mode='keep')
+    for s in p.stations():
+        assert (s['subchannel_uid'], s['port'], s['ptag']) == before[s['id']]

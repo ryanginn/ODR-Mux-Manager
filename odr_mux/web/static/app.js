@@ -1014,7 +1014,7 @@ async function pageStations(root, parts) {
   const preview = async () => {
     const body = { order, remove: [...removed], mode };
     const pl = await api("POST", "/api/stations/plan", body);
-    const affected = pl.stations.filter((s) => s.changes.length || s.old_position !== s.new_position);
+    const affected = pl.stations.filter((s) => s.changes.length || s.moved);
     const content = h("div", { class: "stack" },
       pl.removed.length ? h("div", { class: "banner red" }, icon("trash"), h("div", { class: "grow" }, h("b", null, "Removing: "), pl.removed.map((r) => r.label).join(", "))) : null,
       mode === "renumber" && affected.some((a) => a.changes.length) ? h("div", { class: "banner amber" }, icon("alert"), h("div", { class: "grow" },
@@ -1022,7 +1022,8 @@ async function pageStations(root, parts) {
         "Anything outside the manager that points at the old numbers (scripts writing DLS/slides into mot folders, stats readers, firewall rules, remote-control scripts) has to be repointed. Every affected station is listed below.")) : null,
       affected.length ? h("div", { class: "table-wrap" }, h("table", null, h("thead", null, h("tr", null, h("th", null, "Station"), h("th", null, "Position"), h("th", null, "Changes"))),
         h("tbody", null, affected.map((a) => h("tr", null, h("td", null, a.label), h("td", { class: "mono" }, a.old_position === a.new_position ? a.new_position : `${a.old_position} → ${a.new_position}`),
-          h("td", { class: "small" }, a.changes.length ? a.changes.map((c) => h("div", { class: "mono" }, `${c.what}: ${c.old} → ${c.new}`)) : h("span", { class: "muted" }, "order only"))))))) : null,
+          h("td", { class: "small" }, a.changes.length ? a.changes.map((c) => h("div", { class: "mono" }, `${c.what}: ${c.old} → ${c.new}`)) : h("span", { class: "muted" }, "moved in the list; numbers unchanged"))))))) : null,
+      !affected.length && pl.removed.length ? h("p", { class: "small muted" }, mode === "renumber" ? "No other station needs a new number." : "Every other station keeps its place, numbers, port and folder.") : null,
       pl.impact.length ? h("div", { class: "stack tight" }, h("h3", null, "What to repoint outside the manager"),
         pl.impact.map((it) => h("div", { class: "card card-pad impact" + (it.removed ? " removed" : "") }, h("b", null, (it.removed ? "Removed: " : "") + it.label),
           h("ul", null, it.items.map((x) => h("li", null, x)))))) : null,
