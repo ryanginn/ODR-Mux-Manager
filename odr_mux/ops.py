@@ -360,7 +360,7 @@ def create_encoders(p: Project, st_label: str, ptag: str, port: int, enc: dict, 
     while f'odr-audioencoder-{n}' in names or f'odr-padencoder-{n}' in names:
         n = f'{base}{i}'
         i += 1
-    mot = mot_root(p) / ptag
+    mot = mot_root(p) / (pad.get('folder') or new_folder(p, st_label))
     f = encoder_file(p)
     fs = [{'op': 'mkdir', 'path': str(mot / 'slide')},
           {'op': 'touch', 'path': str(mot / 'INFO.dls')}]
@@ -1011,3 +1011,106 @@ def remove_programs(p: Project, names: List[str]) -> dict:
         sec.file.remove_section(sec)
         fs.append({'op': 'stop_program', 'name': name})
     return {'fs': fs, 'removed': [f['name'] for f in fs]}
+
+
+# ------------------------------------------------------------------ now playing
+def nowplaying_pad(p: Project, sid: str, on: bool, before: Optional[dict] = None) -> dict:
+    """Point a station's odr-padenc at the manager's now-playing slide folder (``--dir <MOT>/np-slides
+    --sleep 0 --erase``), or back to what it had before. Returns {'fs', 'before'}."""
+    st = p.station(sid)
+    if not st or not st.get('pad_program'):
+        raise ValueError('This station has no odr-padenc to send slides with.')
+    enc = st['encoder'] or {}
+    if not enc.get('mot_dir'):
+        raise ValueError('This station has no MOT folder (set a slide folder or DLS file first).')
+    np_dir = str(Path(enc['mot_dir']) / 'np-slides')
+    prog = p.program(st['pad_program'])
+    if on:
+        was = {'slide_dir': enc.get('slide_dir'), 'sleep': enc.get('sleep'), 'erase': bool(enc.get('erase'))}
+        update_encoder(p, st, {}, {'slide_dir': np_dir, 'sleep': 0, 'erase': True})
+        op = {'op': 'mkdir', 'path': np_dir}
+        if prog is not None and prog.get('user'):
+            op['owner'] = prog.get('user')
+            if prog.get('group'):
+                op['group'] = prog.get('group')
+        return {'fs': [op], 'before': was if (enc.get('slide_dir') or '').rstrip('/') != np_dir else before}
+    b = before or {}
+    update_encoder(p, st, {}, {'slide_dir': b.get('slide_dir') or str(Path(enc['mot_dir']) / 'slide'),
+                               'sleep': b.get('sleep') if b.get('sleep') is not None else 20,
+                               'erase': bool(b.get('erase'))})
+    return {'fs': [], 'before': None}
+
+
+# ------------------------------------------------------------------ station folders
+FOLDER_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$')
+_PTAG_FOLDER = re.compile(r'^P\d+$')
+
+
+def folder_name(label: str) -> str:
+    """A folder name from a station name: "Radio Nova 80s" -> "radio-nova-80s"."""
+    import unicodedata
+    plain = unicodedata.normalize('NFKD', label or '').encode('ascii', 'ignore').decode()
+    s = re.sub(r'[^a-z0-9]+', '-', plain.lower()).strip('-')[:40].strip('-')
+    return s or 'station'
+
+
+def used_folders(p: Project, but: Optional[str] = None) -> set:
+    names = set()
+    for st in p.stations():
+        md = (st.get('encoder') or {}).get('mot_dir') or st.get('mot_dir')
+        if md and st['id'] != but:
+            names.add(Path(md).name.lower())
+    return names
+
+
+def new_folder(p: Project, label: str) -> str:
+    """A free folder name for a new station, from its name (radio-nova, radio-nova-2, ...)."""
+    base = folder_name(label)
+    root = mot_root(p)
+    used = used_folders(p)
+    n, i = base, 2
+    while n.lower() in used or (root / n).exists():
+        n = f'{base}-{i}'
+        i += 1
+    return n
+
+
+def _swap_prefix(val: str, old: str, new: str) -> str:
+    """Replace the folder ``old`` with ``new`` wherever a path inside ``val`` starts with it."""
+    rx = re.compile(re.escape(old.rstrip('/')) + r'(?=/|$|\s|")')
+    return rx.sub(new.rstrip('/'), val)
+
+
+def rename_folder(p: Project, sid: str, name: str, check_disk: bool = True) -> dict:
+    """Give a station's MOT folder (slides, DLS, stream-title file) a new name in the same parent folder,
+    e.g. mot/P05 -> mot/radio-nova. Rewrites every path in its odr-padenc and odr-audioenc programs.
+    Returns {'fs', 'old', 'new'}."""
+    st = p.station(sid)
+    if not st:
+        raise ValueError('No such station.')
+    md = (st.get('encoder') or {}).get('mot_dir') or st.get('mot_dir')
+    if not md:
+        raise ValueError('This station has no MOT folder (no slide folder or DLS file).')
+    name = (name or '').strip()
+    if not FOLDER_RE.match(name):
+        raise ValueError('Use letters, digits, dots, dashes and underscores (up to 48), starting with a letter or digit.')
+    old = Path(md.rstrip('/'))
+    new = old.parent / name
+    if new == old:
+        raise ValueError('That is already its folder name.')
+    if name.lower() in used_folders(p, but=sid):
+        raise ValueError(f'Another station already uses {name}.')
+    if check_disk and new.exists():
+        raise ValueError(f'{new} already exists.')
+    changed = False
+    for prog_name in (st.get('pad_program'), st.get('audio_program')):
+        prog = p.program(prog_name) if prog_name else None
+        if prog is None:
+            continue
+        argv = [_swap_prefix(x, str(old), str(new)) for x in prog.argv]
+        if argv != prog.argv:
+            prog.argv = argv
+            changed = True
+    if not changed:
+        raise ValueError('None of its programs use that folder, so there is nothing to rename.')
+    return {'fs': [{'op': 'move_many', 'moves': [{'from': str(old), 'to': str(new)}]}], 'old': str(old), 'new': str(new)}

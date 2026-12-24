@@ -40,11 +40,12 @@ DLPLUS_TYPES = {1: 'title', 2: 'album', 3: 'track', 4: 'artist', 5: 'composition
                 8: 'composer', 9: 'band', 10: 'comment', 11: 'genre', 12: 'news', 13: 'news.local', 14: 'stock',
                 15: 'sport', 16: 'lottery', 17: 'horoscope', 18: 'daily', 19: 'health', 20: 'event', 21: 'scene',
                 22: 'cinema', 23: 'tv', 24: 'datetime', 25: 'weather', 26: 'traffic', 27: 'alarm',
-                28: 'advertisement', 29: 'url', 30: 'other', 31: 'now', 32: 'next', 33: 'part', 34: 'host',
-                35: 'editorial', 36: 'frequency', 37: 'homepage', 38: 'subchannel', 39: 'phone.hotline',
-                40: 'phone.studio', 41: 'phone', 42: 'sms.studio', 43: 'sms', 44: 'email.hotline',
-                45: 'email.studio', 46: 'email', 47: 'mms', 48: 'chat', 49: 'chat.centre', 50: 'vote.question',
-                51: 'vote.centre', 59: 'place', 60: 'appointment', 61: 'identifier', 62: 'purchase', 63: 'get_data'}
+                28: 'advertisement', 29: 'url', 30: 'other', 31: 'station.short', 32: 'station', 33: 'now',
+                34: 'next', 35: 'part', 36: 'host', 37: 'editorial', 38: 'frequency', 39: 'homepage',
+                40: 'subchannel', 41: 'phone.hotline', 42: 'phone.studio', 43: 'phone', 44: 'sms.studio',
+                45: 'sms', 46: 'email.hotline', 47: 'email.studio', 48: 'email', 49: 'mms', 50: 'chat',
+                51: 'chat.centre', 52: 'vote.question', 53: 'vote.centre', 59: 'place', 60: 'appointment',
+                61: 'identifier', 62: 'purchase', 63: 'get_data'}
 
 
 def parse_dls_text(raw: str) -> dict:

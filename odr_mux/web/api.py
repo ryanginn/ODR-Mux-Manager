@@ -644,6 +644,8 @@ def put_station(sid):
         dyn().rename(sid, new)
     if new != sid and wdog():
         wdog().rename_station(sid, new)
+    if new != sid and current_app.config.get('NOWPLAYING'):
+        current_app.config['NOWPLAYING'].rename(sid, new)
     return get_station(new)
 
 
@@ -1518,8 +1520,12 @@ def rollback(bid):
 
 
 # ===================================================================== whole-setup backup
+def _np():
+    return current_app.config.get('NOWPLAYING')
+
+
 RESTORE_MAX = 64 * 1024 * 1024
-RESTORE_PARTS = ('config', 'dynpty', 'schedule', 'settings', 'users', 'pad')
+RESTORE_PARTS = ('config', 'dynpty', 'schedule', 'settings', 'users', 'pad', 'nowplaying', 'watchdog')
 
 
 def _upload_path():
@@ -1546,7 +1552,9 @@ def setup_backup_export():
     data = backup.export(ws(), cfg(), SETTING_KEYS, keys=flag('keys'), users=flag('users'), pad=flag('pad'),
                          dynpty=dyn().configs() if dyn() else None,
                          schedule=sch.load() if sch else None,
-                         user_rows=_user_rows_export() if flag('users') else None)
+                         user_rows=_user_rows_export() if flag('users') else None,
+                         nowplaying=_np().configs() if _np() else None, nowplaying_dir=_np().dir if _np() else None,
+                         watchdog=wdog().load() if wdog() else None)
     label = re.sub(r'[^A-Za-z0-9_-]+', '-', ws().live().ensemble().get('label') or 'mux').strip('-') or 'mux'
     name = f'odr-mux-manager-{label}-{time.strftime("%Y%m%d-%H%M")}.zip'
     audit('setup.export', name, {k: flag(k) for k in ('keys', 'users', 'pad')})
@@ -1656,6 +1664,10 @@ def setup_backup_restore():
                                  'for the encoders to run')
         if parts['pad']:
             log += backup.restore_pad(arc, root)
+        if parts['nowplaying'] and _np():
+            log += backup.restore_nowplaying(arc, _np())
+        if parts['watchdog'] and wdog():
+            log += backup.restore_watchdog(arc, wdog())
         if parts['dynpty'] and dyn():
             conf = arc.json('state/dynpty.json') or {}
             dp = dyn()
@@ -2330,3 +2342,6 @@ def delete_process(name):
     if wdog():
         wdog().forget([name])
     return jsonify(ok=True)
+
+
+from . import nowplaying_api  # noqa: E402,F401  (registers its routes on bp)

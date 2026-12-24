@@ -666,3 +666,32 @@ button.dash-pill { cursor: pointer; }
 /* ---------- schedule: time slots ---------- */
 .sched-slot input[type=time] { width: 8.5em; flex: none; }
 .sched-slot .check { margin-right: 4px; }
+
+/* now playing */
+.np-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.np-chips .chip { cursor: pointer; border: 1px solid var(--border); background: var(--bg-2, transparent); font: inherit; font-size: 12px; padding: 2px 8px; border-radius: 999px; }
+.np-chips .chip:hover { border-color: var(--accent); }
+.np-preview { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; min-height: 1.6em; }
+.np-preview .err { color: var(--danger, #c33); }
+.chip.tag { font-size: 11px; }
+.np-layouts { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px; }
+.np-layout { display: flex; flex-direction: column; gap: 4px; padding: 6px; border: 2px solid var(--border); border-radius: 8px; background: none; color: inherit; cursor: pointer; text-align: left; font: inherit; }
+.np-layout img { width: 100%; aspect-ratio: 4 / 3; border-radius: 4px; background: #000; }
+.np-layout.on { border-color: var(--accent); }
+.np-pics { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 12px; }
+.np-pics figure { margin: 0; display: flex; flex-direction: column; gap: 6px; }
+.np-pics img, .np-pics .np-empty { width: 100%; aspect-ratio: 4 / 3; object-fit: contain; border-radius: 6px; background: repeating-conic-gradient(#8882 0% 25%, transparent 0% 50%) 50% / 16px 16px; }
+.np-pics .np-empty { display: flex; align-items: center; justify-content: center; color: var(--muted); }
+.np-now { font-size: 1.05em; display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; }
+.np-tpl > input { flex: 1 1 auto; min-width: 0; }
+.np-tpl > select { flex: 0 0 170px; width: 170px; }
+.np-cycle > input { flex: 1 1 auto; min-width: 0; }
+.np-cycle > select { flex: 0 0 190px; width: 190px; }
+input[type=color] { width: 64px; height: 36px; padding: 2px; }
+@media (max-width: 700px) {
+  .np-tpl, .np-cycle { flex-wrap: wrap; }
+  .np-tpl > input, .np-cycle > input { flex-basis: 100%; }
+  .np-tpl > select, .np-cycle > select { flex: 1 1 auto; width: auto; }
+  .np-layouts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .np-pics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

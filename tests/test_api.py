@@ -595,3 +595,55 @@ def test_helper_programs_and_station_removal(env):
     assert a.delete('/api/processes/other-helper', headers=ah).status_code == 200
     assert 'other-helper' not in {x['name'] for x in a.get('/api/processes').json['programs']}
     assert a.delete('/api/processes/elsewhere', headers=ah).status_code == 400  # not in the files
+
+
+def test_now_playing_api_folder_rename_and_backup(env):
+    import base64
+    import io
+    import zipfile
+    from odr_mux.nowplaying.engine import NowPlaying
+    from odr_mux.watchdog import Watchdog
+    app, cfg, root = env
+    ws = app.config['WS']
+    app.config['NOWPLAYING'] = n = NowPlaying(ws, cfg, realtime=False)
+    app.config['WATCHDOG'] = Watchdog(ws, cfg)
+    a, ah = _admin(env)
+    d = a.get('/api/stations/2501/nowplaying').json
+    assert d['config']['enabled'] is False and any(l['id'] == 'mrwish' and l['credit'] for l in d['layouts'])
+    conf = d['config']
+    conf.update(enabled=True)
+    conf['source'].update(kind='mairlist', url='http://127.0.0.1:9/playlist/0/content', password='s3cret')
+    conf['dls']['cycle'] = ['Call <tag42>01 234 5678</tag42>']
+    r = a.put('/api/stations/2501/nowplaying', json=conf, headers=ah)
+    assert r.status_code == 200 and r.json['config']['source']['password'] == '' and r.json['config']['source']['has_password']
+    pv = a.post('/api/stations/2501/nowplaying/dls-preview', json={'template': '"{Title}" {Artist}'}, headers=ah).json
+    assert pv['ok'] and pv['text'].startswith('"') and {t['name'] for t in pv['tags']} >= {'title', 'artist'}
+    assert not a.post('/api/stations/2501/nowplaying/dls-preview', json={'template': '{artist'}, headers=ah).json['ok']
+    png = io.BytesIO()
+    from PIL import Image
+    Image.new('RGB', (64, 64), (200, 0, 40)).save(png, 'PNG')
+    assert a.put('/api/stations/2501/nowplaying/assets/logo', json={'data': base64.b64encode(png.getvalue()).decode()},
+                 headers=ah).status_code == 200
+    # the backup carries the settings and the logo, not the password (unless keys are asked for)
+    z = zipfile.ZipFile(io.BytesIO(a.get('/api/setup-backup').data))
+    assert 'state/nowplaying/2501/logo.img' in z.namelist()
+    assert b's3cret' not in z.read('state/nowplaying.json')
+    with_keys = zipfile.ZipFile(io.BytesIO(a.get('/api/setup-backup?keys=1').data))
+    assert b's3cret' in with_keys.read('state/nowplaying.json')
+    data = a.get('/api/setup-backup').data
+    a.delete('/api/stations/2501/nowplaying/assets/logo', headers=ah)
+    n.put('2501', None)
+    info = a.post('/api/setup-backup/inspect', data=data, headers={**ah, 'Content-Type': 'application/zip'}).json
+    assert info['nowplaying'] == 1
+    res = a.post('/api/setup-backup/restore', json={'parts': {'nowplaying': True}}, headers=ah).json
+    assert res['ok'], res
+    assert n.get('2501')['enabled'] and n.get('2501')['dls']['cycle'] == conf['dls']['cycle']
+    assert 'logo' in n.assets('2501')
+    # folders: a P## folder can take the station's name (a staged change)
+    f = a.get('/api/stations/2501/folder').json
+    assert f['name'] == 'P01' and f['tagged'] and f['suggest'] == 'rte-radio-1'
+    r = a.post('/api/stations/2501/folder', json={'name': 'rte-radio-1'}, headers=ah)
+    assert r.status_code == 200 and r.json['name'] == 'rte-radio-1' and not r.json['tagged']
+    assert a.post('/api/stations/2502/folder', json={'name': 'rte-radio-1'}, headers=ah).status_code == 400
+    r = a.post('/api/folders/name-all', headers=ah).json
+    assert {x['id'] for x in r['renamed']} >= {'2502', '2503'} and all('/P0' not in x['to'] for x in r['renamed'])

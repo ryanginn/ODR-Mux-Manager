@@ -77,12 +77,15 @@ def cmd_serve(args):
     tones = ToneService(ws, cfg)
     from .dabmuxwatch import AutoRestart
     autorestart = AutoRestart(ws, cfg)
+    from .nowplaying.engine import NowPlaying
+    nowplaying = NowPlaying(ws, cfg)
     if not args.no_monitor:
         dyn.start()
         sched.start()
         tones.start()
+        nowplaying.start()
     autorestart.start()
-    app = create_app(cfg, ws, mon, dyn, sched)
+    app = create_app(cfg, ws, mon, dyn, sched, nowplaying)
     app.config['TONES'] = tones
     app.config['DABMUX_RESTART'] = autorestart
     from cheroot import wsgi

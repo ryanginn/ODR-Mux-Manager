@@ -1531,3 +1531,31 @@ def test_watchdog_restarts_what_supervisor_gave_up_on(tmp_path):
     # helpers follow a station's new SId
     w.rename_station('2501', '2601')
     assert w.helpers_of('2601') == ['dlplus', 'shown-only']
+
+
+def test_new_stations_get_a_named_folder_that_can_be_renamed(tmp_path):
+    p = Project.load(MPBNL)
+    r = ops.add_station(p, {'label': 'Radio Nova 80s!', 'sid': '0x24FF', 'codec': 'hev2', 'bitrate': 48,
+                            'encoder': {'input': 'http://x/y.mp3'}})
+    st = p.station(r['station'])
+    assert Path(st['encoder']['mot_dir']).name == 'radio-nova-80s'
+    assert st['ptag'] == 'P27'                       # the tag (comments, stats, ports) is unchanged
+    # a folder name is never shared, and an old P## folder can take a name too
+    assert ops.new_folder(p, 'Radio Nova 80s') == 'radio-nova-80s-2'
+    assert ops.folder_name('Raidió R-R') == 'raidio-r-r'
+    one = p.station('2491')
+    old = one['encoder']['mot_dir']
+    pa = Args.parse(p.program(one['audio_program']).argv)
+    pa.set('write-icy-text', old.rstrip('/') + '/INFO.dls')
+    p.program(one['audio_program']).argv = pa.to_argv()
+    res = ops.rename_folder(p, '2491', 'mpb-radio-1', check_disk=False)
+    one = p.station('2491')
+    assert one['encoder']['mot_dir'].endswith('/mot/mpb-radio-1')
+    assert one['encoder']['slide_dir'].rstrip('/').endswith('/mot/mpb-radio-1/slide')
+    assert one['encoder']['dls_files'] == [one['encoder']['mot_dir'] + '/INFO.dls']
+    assert Args.parse(p.program(one['audio_program']).argv).get('write-icy-text').endswith('/mpb-radio-1/INFO.dls')
+    assert res['fs'] == [{'op': 'move_many', 'moves': [{'from': old.rstrip('/'), 'to': one['encoder']['mot_dir']}]}]
+    with pytest.raises(ValueError):
+        ops.rename_folder(p, '2491', 'radio-nova-80s', check_disk=False)   # taken by the new station
+    with pytest.raises(ValueError):
+        ops.rename_folder(p, '2491', '../etc', check_disk=False)

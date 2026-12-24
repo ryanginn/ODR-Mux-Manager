@@ -117,14 +117,14 @@ def impact_report(p: Project, by_id, result_stations, removed) -> List[dict]:
             if c['what'] == 'P tag':
                 enc = s.get('encoder') or {}
                 md = enc.get('mot_dir') or s.get('mot_dir')
-                newmd = md.replace(c['old'], c['new']) if md else None
-                if md:
+                newmd = re.sub(_PTAG_RE.format(re.escape(c['old'])), c['new'], md) if md else None
+                if md and newmd != md:
                     items.append(f'MOT folder moves {md} → {newmd}: point any script that writes DLS text or '
                                  f'slides for this station at the new folder.')
                 if enc.get('stats'):
                     items.append(f'Stats socket {enc["stats"]} → {enc["stats"].replace(c["old"], c["new"])}: '
                                  f'update any level meter or monitoring that reads it.')
-                if enc.get('icy_text'):
+                if enc.get('icy_text') and md and newmd != md and enc['icy_text'].startswith(md.rstrip('/')):
                     items.append(f'ICY text file {enc["icy_text"]} moves with the folder; anything that reads it '
                                  f'must follow.')
             elif c['what'] == 'input port':
