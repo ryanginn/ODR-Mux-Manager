@@ -47,6 +47,9 @@ def plan(p: Project, order: List[str], remove: List[str] = (), mode: str = 'keep
     missing = [s['id'] for s in stations if s['id'] not in keep and s['id'] not in remove]
     keep += missing  # stations not mentioned keep their relative order at the end
     old_order = [s['id'] for s in stations]
+    # a removal shifts everything below it up a row; only a change of place among the stations that
+    # stay counts as a move
+    old_rel = [k for k in old_order if k not in remove]
 
     changes: Dict[str, List[dict]] = {k: [] for k in keep}
     assign: Dict[str, dict] = {k: {} for k in keep}
@@ -100,7 +103,8 @@ def plan(p: Project, order: List[str], remove: List[str] = (), mode: str = 'keep
                 w = len(s['ptag']) - 1
                 _c('P tag', s['ptag'], f'P{a["ptag"]:0{w}d}')
         result_stations.append({'id': k, 'label': s['label'], 'old_position': old_order.index(k) + 1,
-                                'new_position': pos, 'changes': ch, 'feed': s['feed']})
+                                'new_position': pos, 'moved': old_rel.index(k) != pos - 1,
+                                'changes': ch, 'feed': s['feed']})
 
     removed = [{'id': k, 'label': by_id[k]['label'], 'position': old_order.index(k) + 1} for k in remove]
     return {'mode': mode, 'stations': result_stations, 'removed': removed,
