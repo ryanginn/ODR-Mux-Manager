@@ -1468,3 +1468,66 @@ def test_scheduler_runs_each_slot(tmp_path):
         assert [h['phase'] for h in reversed(sch.overview()['history'])] == ['start', 'end', 'start', 'end']
     finally:
         rc.close()
+
+
+def test_watchdog_restarts_what_supervisor_gave_up_on(tmp_path):
+    from odr_mux.watchdog import Watchdog
+
+    class Sup:
+        def __init__(self):
+            self.calls = []
+
+        def start(self, n):
+            self.calls.append(('start', n))
+
+        def restart(self, n):
+            self.calls.append(('restart', n))
+
+    class WS:
+        progress = {}
+
+        def __init__(self):
+            self.sup = Sup()
+
+        def supervisor(self):
+            return self.sup
+
+    ws = WS()
+    w = Watchdog(ws, {'state_dir': str(tmp_path)})
+    w.sync = True
+    st = [{'id': '2501', 'audio_program': 'enc-a', 'pad_program': 'pad-a'},
+          {'id': '2502', 'audio_program': 'enc-b', 'pad_program': None}]
+    w.set_helper('dlplus', '2501', True)
+    w.set_helper('shown-only', '2501', False)
+    t = 1000.0
+    procs = {'enc-a': {'statename': 'FATAL'}, 'pad-a': {'statename': 'STOPPED'}, 'enc-b': {'statename': 'RUNNING', 'start': t - 5},
+             'dlplus': {'statename': 'EXITED'}, 'shown-only': {'statename': 'FATAL'}}
+    w.tick(st, procs, {}, now=t)
+    assert ws.sup.calls == [('start', 'enc-a'), ('start', 'dlplus')]     # not STOPPED, not unwatched
+    w.tick(st, procs, {}, now=t + 5)                                      # waits before trying again
+    assert len(ws.sup.calls) == 2
+    w.tick(st, procs, {}, now=t + 11)
+    assert ws.sup.calls[2:] == [('start', 'enc-a'), ('start', 'dlplus')]
+    w.tick(st, procs, {}, now=t + 11 + 20)                               # 2nd wait is longer (30 s)
+    assert len(ws.sup.calls) == 4
+    assert [x['name'] for x in w.log()][:2] == ['dlplus', 'enc-a'] and w.log()[0]['why'] == 'exited'
+    # an encoder that runs but odr-dabmux gets nothing from: restarted after nodata_secs
+    w.settings(nodata_secs=60)
+    procs['enc-b']['start'] = t
+    snap = {'2502': {'input_state': 'NoData'}}
+    w.tick(st, procs, snap, now=t + 100)
+    w.tick(st, procs, snap, now=t + 150)
+    assert ('restart', 'enc-b') not in ws.sup.calls
+    w.tick(st, procs, snap, now=t + 161)
+    assert ws.sup.calls[-1] == ('restart', 'enc-b') and 'no data' in w.log()[0]['why']
+    # nothing during an Apply, nothing when turned off
+    n = len(ws.sup.calls)
+    ws.progress = {'running': True}
+    w.tick(st, procs, {}, now=t + 5000)
+    ws.progress = {}
+    w.settings(enabled=False)
+    w.tick(st, procs, {}, now=t + 6000)
+    assert len(ws.sup.calls) == n
+    # helpers follow a station's new SId
+    w.rename_station('2501', '2601')
+    assert w.helpers_of('2601') == ['dlplus', 'shown-only']

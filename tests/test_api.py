@@ -550,3 +550,48 @@ def test_off_air_and_sharing_stations_can_be_removed(env):
     assert {s['id']: s['subchannel_uid'] for s in lst['stations'] if s['id'] in before} == before   # not renumbered
     assert a.get(f'/api/stations/{off}').status_code == 404
     assert a.delete(f'/api/stations/{host}/offair', headers=ah).status_code == 400     # on air: use the list
+
+
+def test_helper_programs_and_station_removal(env):
+    app, cfg, root = env
+    a, ah = _admin(env)
+    st = [s for s in a.get('/api/stations').json['stations'] if s['kind'] == 'audio']
+    sid, other = st[0]['id'], st[1]['id']
+    sup = str(root / 'supervisor' / 'odr-encoders.conf')
+    body = {'name': 'ghr-dlplus-encoder', 'file': sup, 'command': 'python3 run.py', 'directory': '/home/ryan/dab/np/ghr',
+            'user': 'ryan', 'station': sid, 'watch': True}
+    for bad, msg in (({'name': 'bad name'}, 'Program name'), ({'directory': 'np/ghr'}, 'absolute'),
+                     ({'command': 'echo 50%'}, '%%'), ({'name': st[0]['audio_program'] if st[0].get('audio_program') else 'x', 'file': 'nope'}, '')):
+        r = a.post('/api/processes', json={**body, **bad}, headers=ah)
+        assert r.status_code == 400 and msg in r.json['error'], r.json
+    r = a.post('/api/processes', json=body, headers=ah)
+    assert r.status_code == 200, r.json
+    d = a.get('/api/processes').json
+    row = next(x for x in d['programs'] if x['name'] == 'ghr-dlplus-encoder')
+    assert row['kind'] == 'helper' and row['station'] == sid and row['watch'] and row['in_config']
+    assert row['config']['directory'] == '/home/ryan/dab/np/ghr' and 'goes live with Apply' in row['description']
+    assert sup in d['files'] and d['settings'] == {'enabled': True, 'nodata_secs': 60}
+    assert a.post('/api/processes', json=body, headers=ah).status_code == 400          # exists already
+    r = a.put('/api/processes/ghr-dlplus-encoder', json={'command': 'python3 run.py --fast', 'directory': '', 'user': 'ryan'}, headers=ah)
+    assert r.status_code == 200, r.json
+    row = next(x for x in a.get('/api/processes').json['programs'] if x['name'] == 'ghr-dlplus-encoder')
+    assert row['config']['command'] == 'python3 run.py --fast' and row['config']['directory'] == ''
+    # a second helper on another station, and one attached only (not in the mux's files)
+    assert a.post('/api/processes', json={**body, 'name': 'other-helper', 'station': other}, headers=ah).status_code == 200
+    assert a.put('/api/processes/elsewhere/attach', json={'station': sid, 'watch': True}, headers=ah).status_code == 200
+    assert a.put('/api/processes/settings', json={'nodata_secs': 5}, headers=ah).status_code == 400
+    assert a.put('/api/processes/settings', json={'enabled': False, 'nodata_secs': 0}, headers=ah).json == {'enabled': False, 'nodata_secs': 0}
+    # removing the station with its helper: the helper goes from the file; the outside one is detached
+    order = [s['id'] for s in st if s['id'] != sid]
+    r = a.post('/api/stations/reorder', json={'order': order, 'remove': [sid], 'mode': 'keep',
+                                               'remove_helpers': ['ghr-dlplus-encoder', 'other-helper']}, headers=ah)
+    assert r.status_code == 200, r.json
+    d = a.get('/api/processes').json
+    names = {x['name']: x for x in d['programs']}
+    assert 'ghr-dlplus-encoder' not in names                       # deleted
+    assert names['other-helper']['station'] == other               # another station's: not touched
+    assert names['elsewhere']['station'] is None and names['elsewhere']['watch']
+    # delete a helper on its own
+    assert a.delete('/api/processes/other-helper', headers=ah).status_code == 200
+    assert 'other-helper' not in {x['name'] for x in a.get('/api/processes').json['programs']}
+    assert a.delete('/api/processes/elsewhere', headers=ah).status_code == 400  # not in the files

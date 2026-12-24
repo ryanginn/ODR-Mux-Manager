@@ -525,6 +525,7 @@ const NAV = [
   ["MONITOR", [
     ["monitor", "On air", "activity", () => true],
     ["dash", "Dashboard", "phone", () => true],
+    ["procs", "Processes", "heart", isViewer],
     ["stations", "Stations", "grid", isViewer],
     ["ensemble", "Ensemble", "layers", isViewer],
   ]],
@@ -645,7 +646,7 @@ function route() {
   const pages = { monitor: pageMonitor, stations: pageStations, ensemble: pageEnsemble, linking: pageLinking, announcements: pageAnnouncements, schedule: pageSchedule,
     data: pageData, dmb: pageDmb, outputs: pageOutputs, checks: pageChecks, changes: pageChanges, files: pageFiles,
     import: pageImport, users: pageUsers, settings: pageSettings, audit: pageAudit, account: pageAccount,
-    dash: pageDashboard, cumap: pageCuMap, backup: pageBackup };
+    dash: pageDashboard, cumap: pageCuMap, backup: pageBackup, procs: pageProcesses };
   let fn = pages[key] || pageMonitor;
   if (!isViewer() && key !== "account" && key !== "dash") fn = pageMonitor;
   if (!S.configured && isViewer() && !["import", "users", "settings", "audit", "account", "backup"].includes(key)) fn = isAdmin() ? pageImport : pageNotConfigured;
@@ -1026,9 +1027,11 @@ async function pageStations(root, parts) {
         pl.impact.map((it) => h("div", { class: "card card-pad impact" + (it.removed ? " removed" : "") }, h("b", null, (it.removed ? "Removed: " : "") + it.label),
           h("ul", null, it.items.map((x) => h("li", null, x)))))) : null,
       h("p", { class: "small muted" }, "Nothing is changed on air until you Apply. MOT folders are renamed on Apply (two-step, so nothing gets overwritten); a backup is taken first."));
+    const hp = await helperPicker(body.remove);
+    if (hp.el) content.insertBefore(hp.el, content.lastChild);
     const m = modal({ title: "Review station changes", body: content, wide: true,
       foot: [btn("Cancel", { onclick: () => m.close() }), btn("Stage these changes", { cls: "primary", onclick: async () => {
-        try { await api("POST", "/api/stations/reorder", body); m.close(); toast("Staged. Review and apply under Changes.", "ok"); pokeStatus(); route(); } catch (e) { /* toasted */ }
+        try { await api("POST", "/api/stations/reorder", { ...body, remove_helpers: hp.names() }); m.close(); toast("Staged. Review and apply under Changes.", "ok"); pokeStatus(); route(); } catch (e) { /* toasted */ }
       } })] });
   };
   draw();
@@ -1075,8 +1078,34 @@ function sharedCard(list) {
 
 // remove a station that is off air or sharing audio: it is not in the numbered list, so nothing is renumbered
 async function removeParked(label, id, after) {
-  if (!(await confirmDialog(`Remove ${label} for good? Its service, subchannel, encoders, announcements and linking are deleted (slides are archived). Other stations keep their numbers. Staged as a change: Apply under Changes.`, { okText: "Remove", danger: true }))) return;
-  try { await api("DELETE", `/api/stations/${encodeURIComponent(id)}/offair`); toast("Staged. Apply under Changes.", "ok"); pokeStatus(); after ? after() : route(); } catch (e) { /* toasted */ }
+  const hp = await helperPicker([id]);
+  const m = modal({ title: `Remove ${label}`, body: h("div", { class: "stack" },
+      h("p", null, `Remove ${label} for good? Its service, subchannel, encoders, announcements and linking are deleted (slides are archived). Other stations keep their numbers. Staged as a change: Apply under Changes.`), hp.el),
+    foot: [btn("Cancel", { onclick: () => m.close() }), btn("Remove", { cls: "danger", onclick: async () => {
+      try {
+        await api("DELETE", `/api/stations/${encodeURIComponent(id)}/offair`, { remove_helpers: hp.names() });
+        m.close(); toast("Staged. Apply under Changes.", "ok"); pokeStatus(); after ? after() : route();
+      } catch (e) { /* toasted */ }
+    } })] });
+}
+
+// the helper programs attached to stations that are being removed: tick the ones to delete with them
+async function helperPicker(stationIds) {
+  const none = { el: null, names: () => [] };
+  if (!stationIds || !stationIds.length) return none;
+  let d;
+  try { d = await api("GET", "/api/processes", undefined, { quiet: true }); } catch (e) { return none; }
+  const mine = d.programs.filter((p) => p.kind === "helper" && stationIds.includes(p.station));
+  if (!mine.length) return none;
+  const boxes = mine.filter((p) => p.in_config).map((p) => ({ p, t: toggle(`${p.name} (${p.station_label || p.station})`, true) }));
+  const outside = mine.filter((p) => !p.in_config);
+  return {
+    el: h("div", { class: "card card-pad stack tight" }, h("b", null, "Helper programs of these stations"),
+      boxes.length ? h("p", { class: "small muted" }, "Ticked ones are deleted from the supervisor config too (stopped on Apply); unticked ones keep running, no longer attached.") : null,
+      boxes.map((b) => b.t.el),
+      outside.length ? h("p", { class: "small muted" }, `${outside.map((p) => p.name).join(", ")}: not in the mux's supervisor files, so ${outside.length === 1 ? "it is" : "they are"} only detached and keep running.`) : null),
+    names: () => boxes.filter((b) => b.t.box.checked).map((b) => b.p.name),
+  };
 }
 
 function offAirCard(list) {
@@ -2939,3 +2968,115 @@ function pageAccount(root) {
 }
 
 boot();
+
+
+/* ============================== processes ============================== */
+
+const PROC_KIND = { audio: "Audio encoder", pad: "PAD encoder", dmb: "DMB encoder", helper: "Helper", dabmux: "odr-dabmux", other: "Other" };
+
+async function pageProcesses(root) {
+  setCrumbs("Processes");
+  const d = await api("GET", "/api/processes");
+  const ed = isEditor();
+  const stName = (id) => (d.stations.find((s) => s.id === id) || {}).label || id;
+  const act = async (p, what) => {
+    if (what !== "start" && !(await confirmDialog(`${what === "stop" ? "Stop" : "Restart"} ${p.name}?${what === "stop" ? " The watchdog leaves a program that was stopped on purpose alone." : ""}`, { okText: what === "stop" ? "Stop" : "Restart", danger: true }))) return;
+    try { await api("POST", `/api/processes/${encodeURIComponent(p.name)}/${what}`); toast("Done.", "ok"); setTimeout(route, 800); } catch (e) { /* toasted */ }
+  };
+  const showLog = async (p) => {
+    try {
+      const r = await api("GET", `/api/processes/${encodeURIComponent(p.name)}/log`);
+      modal({ title: `${p.name}: log`, wide: true, body: h("div", { class: "code log" }, r.text || "(empty)") });
+    } catch (e) { /* toasted */ }
+  };
+  const stateChip = (p) => {
+    if (!p.state) return h("span", { class: "muted small" }, "?");
+    const cls = p.state === "RUNNING" ? "green" : ["STARTING", "BACKOFF", "NOT LOADED"].includes(p.state) ? "amber" : p.state === "STOPPED" ? "" : "red";
+    return h("span", { class: "chip " + cls }, p.state.toLowerCase());
+  };
+  const byKind = { station: [], other: [] };
+  d.programs.forEach((p) => (p.station || ["audio", "pad", "dmb", "dabmux"].includes(p.kind) ? byKind.station : byKind.other).push(p));
+  const row = (p) => h("tr", null,
+    h("td", null, h("b", { class: "mono small" }, p.name), h("div", { class: "small muted" }, PROC_KIND[p.kind] || p.kind,
+      p.station ? [" · ", h("a", { href: `#/stations/${encodeURIComponent(p.station)}/service` }, p.station_label || p.station)] : "",
+      p.config ? [" · ", h("span", { class: "mono" }, p.config.command)] : "")),
+    h("td", null, stateChip(p), h("div", { class: "small muted" }, p.state === "RUNNING" && p.start ? "up " + fmtDur(Date.now() / 1000 - p.start) : (p.description || ""))),
+    h("td", { class: "small" }, p.watched ? h("span", { class: "chip green" }, icon("heart"), "auto-restart") : h("span", { class: "muted" }, "not watched"),
+      p.retry ? h("div", { class: "small text-red" }, `${p.retry.attempts} attempt${p.retry.attempts === 1 ? "" : "s"}, next in ${p.retry.next_in}s`) : null),
+    h("td", { class: "nowrap" },
+      p.state ? iconBtn("file", "Log", () => showLog(p)) : null,
+      ed && p.state && p.state !== "NOT LOADED" ? (p.state === "RUNNING" ? iconBtn("refresh", "Restart", () => act(p, "restart")) : iconBtn("play", "Start", () => act(p, "start"))) : null,
+      ed && p.state === "RUNNING" && p.kind !== "dabmux" ? iconBtn("pause", "Stop", () => act(p, "stop")) : null,
+      ed && (p.kind === "helper" || p.kind === "other") ? iconBtn("edit", "Attach / edit", () => helperEditor(d, p)) : null,
+      ed && p.kind === "helper" && p.in_config ? iconBtn("trash", "Delete", async () => {
+        if (!(await confirmDialog(`Delete ${p.name} from ${p.config.file.split("/").pop()}? Staged as a change: supervisor stops it on Apply.`, { okText: "Delete", danger: true }))) return;
+        try { await api("DELETE", `/api/processes/${encodeURIComponent(p.name)}`); toast("Staged. Apply under Changes.", "ok"); pokeStatus(); route(); } catch (e) { /* toasted */ }
+      }) : null));
+  const table = (list) => h("div", { class: "table-wrap" }, h("table", null,
+    h("thead", null, h("tr", null, ["Program", "State", "Watchdog", ""].map((x) => h("th", null, x)))), h("tbody", null, list.map(row))));
+  // settings
+  const enabled = toggle("Restart encoders and watched helpers when supervisor gives up on them", d.settings.enabled, { disabled: !ed });
+  const nodata = inp(d.settings.nodata_secs, { type: "number", min: 0, max: 3600, disabled: !ed });
+  const saveSettings = async () => {
+    try { await api("PUT", "/api/processes/settings", { enabled: enabled.box.checked, nodata_secs: parseInt(nodata.value || "0") }); toast("Saved.", "ok"); } catch (e) { /* toasted */ }
+  };
+  put(root,
+    h("div", { class: "page-head" }, h("div", null, h("h1", null, "Processes"),
+      h("p", null, "The programs supervisor runs: each station's encoders, and helpers such as DL Plus or now-playing scripts. Attach a helper to its station so it is watched, shows up in the station's alerts, and can go when the station is removed.")),
+      h("span", { class: "spacer" }), ed ? btn("Add helper", { cls: "primary", icon: "plus", onclick: () => helperEditor(d, null) }) : null),
+    d.supervisor_error ? h("div", { class: "banner red" }, icon("alert"), `Cannot read supervisor: ${d.supervisor_error}`) : null,
+    h("div", { class: "card card-pad stack" }, h("h2", null, "Watchdog"),
+      enabled.el,
+      h("div", { class: "grid-2" }, field("Restart an audio encoder after no data for (s)", nodata, { hint: "When odr-dabmux has received nothing from a running encoder for this long (a stalled stream). 0 = off; 15 to 3600." })),
+      ed ? h("div", null, btn("Save", { cls: "ghost sm", onclick: saveSettings })) : null,
+      h("p", { class: "small muted" }, "supervisor's own autorestart gives up after a few quick failures (FATAL). The watchdog then tries again after 10 s, 30 s, 1, 2 and every 5 minutes. A program stopped on purpose (STOPPED) is left alone.")),
+    h("div", { class: "card mt" }, h("div", { class: "card-head" }, h("h2", null, "Stations")), table(byKind.station)),
+    byKind.other.length ? h("div", { class: "card mt" }, h("div", { class: "card-head" }, h("h2", null, "Other programs"),
+      h("span", { class: "small muted" }, "Not attached to a station. Attach one to watch it.")), table(byKind.other)) : null,
+    d.log.length ? h("details", { class: "advanced mt" }, h("summary", null, `Watchdog restarts (${d.log.length})`),
+      h("div", { class: "table-wrap" }, h("table", null, h("tbody", null, d.log.map((x) => h("tr", null,
+        h("td", { class: "nowrap small" }, x.text), h("td", { class: "mono small" }, x.name), h("td", { class: "small" }, x.why),
+        h("td", { class: "small " + (x.ok ? "muted" : "text-red") }, x.ok ? x.message : x.message))))))) : null);
+}
+
+// attach a program to a station / have it watched; for helpers in the mux's files (or a new one): its command too
+function helperEditor(d, p) {
+  const create = !p;
+  const cfg = (p && p.config) || {};
+  const editable = create || !!(p && p.in_config);
+  const name = inp(p ? p.name : "", { maxlength: 80, placeholder: "ghr-dlplus-encoder", disabled: !create, class: "mono" });
+  const station = sel(p ? p.station || "" : "", [["", "No station"], ...d.stations.map((s) => [s.id, `${s.label} · ${s.id}`])]);
+  const watch = toggle("Watch it: start it again when it stops", p ? p.watch : true);
+  const command = inp(cfg.command || "", { class: "mono", placeholder: "python3 run.py", disabled: !editable });
+  const dir = inp(cfg.directory || "", { class: "mono", placeholder: "/home/ryan/dab/np/ghr", disabled: !editable });
+  const user = inp(create ? d.default_user : cfg.user || "", { placeholder: "runs as root when empty", disabled: !editable });
+  const file = sel(d.files.find((f) => /misc/i.test(f)) || d.files[0] || "", d.files.map((f) => [f, f.split("/").pop()]));
+  const autostart = toggle("Start with supervisor", create ? true : cfg.autostart !== false, { disabled: !editable });
+  const body = h("div", { class: "stack" },
+    h("div", { class: "grid-2" }, field("Program name", name), field("Station", station, { hint: "Its alerts show on the station, and removing the station offers to remove it." })),
+    watch.el,
+    editable ? h("div", { class: "stack" }, h("h3", null, "Program"),
+      field("Command", command, { hint: "As in supervisor's command=. Write a literal % as %%." }),
+      h("div", { class: "grid-2" }, field("Directory", dir), field("User", user)),
+      create ? field("Supervisor file", file, { hint: "One of the mux's supervisor files. Staged: it starts when you Apply." }) : null,
+      autostart.el) :
+      h("p", { class: "small muted" }, "This program is not in the mux's supervisor files, so the manager only watches it; edit its command where it is defined."));
+  const m = modal({ title: create ? "Add a helper program" : p.name, body, wide: true,
+    foot: [btn("Cancel", { onclick: () => m.close() }), btn(create ? "Add" : "Save", { cls: "primary", onclick: async () => {
+      try {
+        if (create) {
+          await api("POST", "/api/processes", { name: name.value.trim(), station: station.value, watch: watch.box.checked, command: command.value,
+            directory: dir.value, user: user.value, file: file.value, autostart: autostart.box.checked });
+          toast("Staged. Apply under Changes to start it.", "ok"); pokeStatus();
+        } else {
+          if (editable && (command.value !== (cfg.command || "") || dir.value !== (cfg.directory || "") || user.value !== (cfg.user || "") || autostart.box.checked !== (cfg.autostart !== false))) {
+            await api("PUT", `/api/processes/${encodeURIComponent(p.name)}`, { command: command.value, directory: dir.value, user: user.value, autostart: autostart.box.checked });
+            toast("Staged. Apply under Changes.", "ok"); pokeStatus();
+          }
+          await api("PUT", `/api/processes/${encodeURIComponent(p.name)}/attach`, { station: station.value, watch: watch.box.checked });
+          if (!editable) toast("Saved.", "ok");
+        }
+        m.close(); route();
+      } catch (e) { /* toasted */ }
+    } })] });
+}

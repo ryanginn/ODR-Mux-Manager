@@ -912,3 +912,102 @@ def remove_off_air(p: Project, key: str, stamp: str = '') -> dict:
     fs: List[dict] = []
     renumber._remove_station(p, st, fs, stamp or time.strftime('%Y%m%d-%H%M%S'))
     return {'id': key, 'label': st['label'], 'fs': fs}
+
+
+# ---------------------------------------------------------------- helper programs
+_PROG_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.\-]{0,79}$')
+
+
+def helper_programs(p: Project) -> List[dict]:
+    """Programs in the mux's supervisor files that are not a station's encoder."""
+    enc = set()
+    for s in p.stations():
+        enc.update(x for x in (s['audio_program'], s['pad_program'], s.get('dmb_program')) if x)
+    dm = p.dabmux_program()
+    if dm is not None:
+        enc.add(dm.program)
+    out = []
+    for f in p.sups.values():
+        for sec in f.programs():
+            if sec.program in enc:
+                continue
+            out.append({'name': sec.program, 'file': str(f.path), 'command': sec.get('command') or '',
+                        'directory': sec.get('directory') or '', 'user': sec.get('user') or '',
+                        'autostart': (sec.get('autostart') or 'true').lower() != 'false'})
+    return out
+
+
+def save_helper(p: Project, name: str, data: dict, create: bool) -> dict:
+    """Create (in `data['file']`) or change a helper program: command, directory, user, autostart."""
+    from .supervisor_conf import sup_bad_percent
+    name = str(name or '').strip()
+    if not _PROG_NAME.match(name):
+        raise OpError('Program name: letters, digits, - _ and . (up to 80).')
+    command = ' '.join(str(data.get('command') or '').split('\n')).strip()
+    if not command:
+        raise OpError('Give the command to run.')
+    if sup_bad_percent(command):
+        raise OpError('A % in the command must be written %% for supervisor.')
+    directory = str(data.get('directory') or '').strip()
+    if directory and not directory.startswith('/'):
+        raise OpError('The directory must be an absolute path (starting with /).')
+    user = str(data.get('user') or '').strip()
+    if user and not re.match(r'^[a-z_][a-z0-9_.\-]{0,31}$', user):
+        raise OpError('Not a valid user name.')
+    sec = p.program(name)
+    if create:
+        if sec is not None:
+            raise OpError(f'A program called {name} already exists.')
+        path = str(data.get('file') or '')
+        f = p.sups.get(path)
+        if f is None:
+            raise OpError('Choose one of the mux\'s supervisor files.')
+        # log next to the other programs of that file (else supervisor's usual folder)
+        logdir = '/var/log/supervisor'
+        for other in f.programs():
+            lf = other.get('stdout_logfile') or other.get('stderr_logfile') or ''
+            if lf.startswith('/') and '%(' not in lf:
+                logdir = str(Path(lf).parent)
+                break
+        entries = {'command': command}
+        if directory:
+            entries['directory'] = directory
+        entries.update({'autostart': 'true' if data.get('autostart', True) else 'false', 'autorestart': 'true',
+                        'priority': '20', 'redirect_stderr': 'true',
+                        'stdout_logfile': f'{logdir}/{name}.log',
+                        'stdout_logfile_maxbytes': '2097152', 'stdout_logfile_backups': '2'})
+        if user:
+            entries.update(user=user, group=user)
+        f.add_program(name, entries)
+    else:
+        if sec is None:
+            raise OpError(f'{name} is not in the mux\'s supervisor files, so it cannot be edited here.')
+        sec.set('command', command)
+        for k, v in (('directory', directory), ('user', user)):
+            if v:
+                sec.set(k, v)
+            elif sec.entry(k) is not None:
+                sec.entries.remove(sec.entry(k))
+        if 'autostart' in data:
+            sec.set('autostart', 'true' if data.get('autostart') else 'false')
+    return {'name': name}
+
+
+def remove_programs(p: Project, names: List[str]) -> dict:
+    """Delete helper programs from the mux's supervisor files; supervisor stops them on Apply."""
+    enc = set()
+    for s in p.stations():
+        enc.update(x for x in (s['audio_program'], s['pad_program'], s.get('dmb_program')) if x)
+    dm = p.dabmux_program()
+    if dm is not None:
+        enc.add(dm.program)
+    fs = []
+    for name in names:
+        if name in enc:
+            raise OpError(f'{name} is a station\'s encoder: remove the station instead.')
+        sec = p.program(name)
+        if sec is None:
+            continue                        # not in the mux's files: nothing to remove here
+        sec.file.remove_section(sec)
+        fs.append({'op': 'stop_program', 'name': name})
+    return {'fs': fs, 'removed': [f['name'] for f in fs]}

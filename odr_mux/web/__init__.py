@@ -91,6 +91,11 @@ def create_app(cfg, workspace=None, monitor=None, dynpty=None, scheduler=None):
         from ..scheduler import Scheduler, make_precheck
         scheduler = Scheduler(workspace, cfg, make_precheck(workspace, cfg))
     app.config['SCHEDULER'] = scheduler
+    wd = getattr(monitor, 'watchdog', None)
+    if wd is None and workspace is not None and cfg.get('state_dir'):
+        from ..watchdog import Watchdog
+        wd = Watchdog(workspace, cfg)
+    app.config['WATCHDOG'] = wd
 
     if cfg.get('behind_proxy'):
         from werkzeug.middleware.proxy_fix import ProxyFix

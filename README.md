@@ -19,6 +19,18 @@ it imports what is there, without changing anything until you click **Apply**.
   dynamic PTY change that's waiting), any announcement it is sending, L/R levels and DLS; plus
   capacity used, odr-dabmux up/down, off-air stations and a reminder of unapplied changes.
   Station monitors see their own stations only.
+- **Processes**: every program supervisor runs, by station: encoders, and helpers such as DL Plus
+  or now-playing scripts, with their state, uptime, log, and Restart/Start/Stop.
+  - **Watchdog**: supervisor's `autorestart` gives up on a program that fails quickly a few times
+    (FATAL), e.g. an encoder whose stream is down. The watchdog starts station encoders and watched
+    helpers again after 10 s, 30 s, 1, 2 and then every 5 minutes, and can restart an audio encoder
+    that runs but has sent odr-dabmux no data for a while (60 s by default; 0 turns it off).
+    Programs stopped on purpose are left alone; nothing is touched during an Apply.
+  - **Attach** any program (also one defined outside the mux's supervisor files) to a station:
+    it is watched, its state shows in the station's alerts, and removing the station offers to
+    remove it from the config too.
+  - **Add helper**: name, command, directory and user; written into one of the mux's supervisor
+    files as a staged change that starts on Apply. Helpers in those files can be edited or deleted.
 - **CU map**: where every subchannel sits in the 864 CU, on air now and after Apply. Drag a block
   (or pick in the list) to fix its start CU or put it at the end; the page shows which on-air
   stations would move before anything is saved, and saves to the draft like any other change.

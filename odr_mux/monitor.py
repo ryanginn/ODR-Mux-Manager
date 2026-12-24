@@ -237,6 +237,8 @@ class Monitor:
         self._procs = (0.0, None, None)
         self._project_cache = (0, None)
         self.onair = None
+        from .watchdog import Watchdog
+        self.watchdog = Watchdog(workspace, cfg)
 
     def start(self):
         if self._thread:
@@ -298,12 +300,15 @@ class Monitor:
         # supervisor
         # encoder state every 5 s (via sudo supervisorctl that is a process spawn + an auth.log line each time)
         procs = None
+        fresh = False
         if time.time() - self._procs[0] >= 5:
+            fresh = True
             try:
                 self._procs = (time.time(), self.ws.supervisor().processes(), None)
             except Exception as e:
                 self._procs = (time.time(), None, str(e)[:300])
         procs = self._procs[1]
+        helpers = self.watchdog.helpers()
         snap['supervisor'] = {'ok': procs is not None, 'error': self._procs[2]} if self._procs[0] else None
         # stats sockets
         stations = p.stations()
@@ -378,6 +383,15 @@ class Monitor:
             elif d['glitching']:
                 d['alerts'].append({'sev': 'warning', 'code': 'unstable',
                                     'msg': f'Buffer under/overruns in the last minute ({xr} since start)'})
+            # helper programs attached to this station (Processes page)
+            d['helpers'] = []
+            for name, hp in sorted(helpers.items()):
+                if hp.get('station') == s['id']:
+                    pi = (procs or {}).get(name)
+                    st_h = pi['statename'] if pi else ('NOT LOADED' if procs is not None else None)
+                    d['helpers'].append({'name': name, 'state': st_h})
+                    if st_h and st_h != 'RUNNING':
+                        d['alerts'].append({'sev': 'warning', 'code': 'helper-down', 'msg': f'{name} {st_h.lower()}'})
             for k in ('audio', 'pad', 'dmb'):
                 if d[k] and d[k]['state'] not in ('RUNNING',):
                     d['alerts'].append({'sev': 'error' if k in ('audio', 'dmb') else 'warning', 'code': f'{k}-down',
@@ -391,6 +405,12 @@ class Monitor:
             snap['onair'] = self.onair.status()
         with self.lock:
             self.snapshot = snap
+        if fresh and procs is not None:
+            try:
+                self.watchdog.tick(stations, procs, snap['stations'])
+            except Exception as e:
+                with self.lock:
+                    self.snapshot['watchdog_error'] = str(e)[:300]
 
     def get(self) -> dict:
         with self.lock:
