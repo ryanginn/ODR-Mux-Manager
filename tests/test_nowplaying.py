@@ -287,3 +287,12 @@ def test_items_before_the_next_song_count_towards_its_start():
     assert r['upcoming']['gap'] is None        # unknown length: no early slide for it
     r = S.parse_mairlist({'Items': base + [{'State': 'queued', 'Title': 'Next', 'Artist': 'B', 'Type': 'Music'}]}, {})
     assert r['upcoming']['gap'] == 0
+
+
+def test_url_mode_dls_is_described_with_its_dl_plus_tags():
+    raw = ('##### parameters { #####\nDL_PLUS=1\nDL_PLUS_ITEM_TOGGLE=0\nDL_PLUS_ITEM_RUNNING=1\n'
+           'DL_PLUS_TAG=1 1 9\nDL_PLUS_TAG=4 13 2\n##### parameters } #####\n"Waterfalls" TLC\n')
+    d = E.describe_dls(E._clean_dls(raw))
+    assert d['text'] == '"Waterfalls" TLC'
+    assert [(t['name'], t['text']) for t in d['tags']] == [('title', 'Waterfalls'), ('artist', 'TLC')]
+    assert E.describe_dls('Just text\n') == {'text': 'Just text', 'tags': []}

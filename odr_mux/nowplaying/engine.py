@@ -236,6 +236,8 @@ class Run:
         self.seq = int(time.time()) % 100000
         self.url_slide = None          # (hash, bytes, ext) in URL mode
         self.url_dls = None
+        self.url_seen = None           # when the URLs were last read
+        self.waiting_noted = False     # the 'odr-padenc is not reading the folder' note is in the log
         self.url_due = 0.0
         self.last_sent = None
 
@@ -531,7 +533,12 @@ class Run:
 
     def tick_slides(self, now: float):
         if not self.info.get('ready'):
+            if not self.waiting_noted and (self.want or self.air_key is not None or self.url_slide):
+                self.note('waiting', f'odr-padenc does not read {self.info.get("np_dir") or "the slide folder"} yet: '
+                                     'slides go out once it does (Slides › odr-padenc, then Apply)')
+                self.waiting_noted = True
             return
+        self.waiting_noted = False
         sl = self.conf['slides']
         if self.conf.get('mode') == 'url':
             if self.url_slide and self.want == 'url':
@@ -696,6 +703,7 @@ class Run:
                     err = f'DLS URL: {e}'
             with self.lock:
                 self.error, self.answered, self.last_poll = err, True, time.time()
+                self.url_seen = self.last_poll
         finally:
             self.polling = False
 
@@ -709,6 +717,12 @@ class Run:
                    'dls': self.dls_text, 'log': list(self.log), 'ready': bool(self.info.get('ready')),
                    'busy_until': self.busy_until, 'last_sent': self.last_sent,
                    'timing': self.timing.describe() if self.timing else None}
+            if self.conf.get('mode') == 'url':
+                us = self.url_slide
+                out['url'] = {'slide': {'size': us['size'], 'ext': us['ext'], 'hash': us['hash'][:12]} if us else None,
+                              'dls': describe_dls(self.url_dls) if self.url_dls else None, 'seen': self.url_seen,
+                              'dls_on': bool((self.conf.get('dls') or {}).get('enabled')) and bool(self.conf['url'].get('dls')),
+                              'slide_on': bool((self.conf.get('slides') or {}).get('enabled')) and bool(self.conf['url'].get('slide'))}
             if self.pending:
                 out['pending'] = {k: self.pending[k] for k in ('title', 'air_at', 'send_at') if k in self.pending}
             if self.early:
@@ -716,6 +730,22 @@ class Run:
             ws = [w for c in self.cache.values() for w in c.get('warnings', [])]
             out['warnings'] = sorted(set(ws))
             return out
+
+
+def describe_dls(content: str) -> dict:
+    """The label and DL Plus tags of an odr-padenc DLS file, for showing on the page."""
+    tags, text = [], content.strip()
+    m = re.match(r'##### parameters \{ #####\n(.*?)\n##### parameters \} #####\n?(.*)', content, re.S)
+    if m:
+        text = m.group(2).strip()
+        raw = text.encode('utf-8')
+        for line in m.group(1).split('\n'):
+            t = re.fullmatch(r'DL_PLUS_TAG=(\d+) (\d+) (\d+)', line.strip())
+            if t:
+                c, st, ln = (int(x) for x in t.groups())
+                tags.append({'type': c, 'name': T.TAG_NAMES.get(c, str(c)),
+                             'text': raw[st:st + ln + 1].decode('utf-8', 'replace')})
+    return {'text': text, 'tags': tags}
 
 
 def _clean_dls(raw: str) -> str:
@@ -1012,6 +1042,10 @@ class NowPlaying:
     def status(self, sid: str, now: Optional[float] = None) -> Optional[dict]:
         run = self.runs.get(sid)
         return run.status(now or time.time()) if run else None
+
+    def url_slide(self, sid: str) -> Optional[dict]:
+        run = self.runs.get(sid)
+        return run.url_slide if run else None
 
 
 def parse_label_ins(v) -> Optional[int]:

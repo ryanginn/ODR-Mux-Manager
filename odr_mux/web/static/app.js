@@ -3191,16 +3191,32 @@ async function nowPlayingTab(body, s) {
         iconBtn("refresh", "Refresh", async () => { try { d.status = (await api("GET", base)).status; drawStatus(d.status); } catch (e) { /* toasted */ } })),
       !c.enabled ? h("p", { class: "muted" }, "Now playing is off for this station. Turn it on below, choose where it reads from, and Save.") : null,
       st && st.error ? h("div", { class: "banner amber" }, icon("alert"), st.error) : null,
-      on ? h("div", { class: "np-now" }, h("b", null, on.title || "—"), on.artist ? h("span", null, ` · ${on.artist}`) : null, on.category ? h("span", { class: "chip" }, on.category) : null,
+      c.enabled && c.mode === "url" ? urlStatus(st) : null,
+      c.enabled && c.mode === "url" ? null : on ? h("div", { class: "np-now" }, h("b", null, on.title || "—"), on.artist ? h("span", null, ` · ${on.artist}`) : null, on.category ? h("span", { class: "chip" }, on.category) : null,
         on.remaining != null ? h("span", { class: "small muted" }, ` · ${Math.round(on.remaining)} s left at the playout`) : null) : (st && c.enabled ? h("p", { class: "muted" }, "Nothing playing (the fallback text is sent).") : null),
       nx ? h("div", { class: "small" }, "Next: ", h("b", null, nx.title), nx.artist ? ` · ${nx.artist}` : "") : null,
-      st && st.dls ? h("div", { class: "small" }, "DLS: ", h("span", { class: "mono" }, st.dls)) : null,
+      st && st.dls && c.mode !== "url" ? h("div", { class: "small" }, "DLS: ", h("span", { class: "mono" }, st.dls)) : null,
       st && st.pending ? h("div", { class: "small" }, "Early slide planned: ", h("b", null, st.pending.title), st.pending.send_at ? ` · handed in ${fmtIn(st.pending.send_at)}` : " · drawing…") : null,
       st && st.early ? h("div", { class: "small" }, "Early slide out for ", h("b", null, st.early.title), ` · due on DAB air ${fmtIn(st.early.air_at)}`) : null,
       (st && st.warnings || []).map((w) => h("div", { class: "banner amber small" }, icon("alert"), w)),
-      sl.enabled && c.enabled && !pad.ready_live ? h("div", { class: "banner blue" }, icon("info"),
-        pad.ready_draft ? "odr-padenc is set to read now-playing slides in the draft: Apply it under Changes."
-          : h("span", null, "Slides need odr-padenc to read the manager's slide folder (", h("span", { class: "mono" }, pad.np_dir || "—"), ", sending each slide as it arrives). DLS works without it.")) : null);
+      sl.enabled && c.enabled && !pad.ready_live ? h("div", { class: "banner amber" }, icon("alert"),
+        pad.ready_draft ? h("span", null, "No slides go out yet: odr-padenc is set to read them in the draft. ", h("a", { href: "#/changes" }, "Apply it under Changes"), ".")
+          : h("span", { class: "grow" }, "No slides go out yet: odr-padenc still reads its own folder. It has to read ", h("span", { class: "mono" }, pad.np_dir || "—"),
+            " and send each slide as it arrives. The DLS text works without this."),
+        !pad.ready_draft && d.can_setup ? btn("Set up odr-padenc", { cls: "sm", onclick: () => padBox.scrollIntoView({ behavior: "smooth", block: "center" }) }) : null) : null);
+  };
+  // URL mode: what was read and what goes out
+  const urlStatus = (st) => {
+    const u = st && st.url;
+    if (!u) return h("p", { class: "muted" }, "Reading the URLs…");
+    return h("div", { class: "np-url" },
+      u.slide && u.slide_on ? h("img", { class: "np-url-slide", src: `${base}/url-slide?h=${u.slide.hash}`, alt: "Slide from the URL" }) : null,
+      h("div", { class: "stack tight grow" },
+        u.dls_on ? h("div", null, h("div", { class: "small muted" }, "DLS"), u.dls ? h("div", null, h("b", { class: "mono" }, u.dls.text || "(empty)"),
+          u.dls.tags.map((t) => h("span", { class: "chip tag" }, `${t.name}: ${t.text}`))) : h("span", { class: "muted" }, "nothing read yet")) : h("div", { class: "small muted" }, "DLS: not sent"),
+        u.slide_on ? h("div", { class: "small" }, u.slide ? `Slide: ${u.slide.ext.toUpperCase()}, ${fmtBytes(u.slide.size)}${st.last_sent ? ` · last handed to odr-padenc ${fmtAgo(st.last_sent.t)}` : " · not handed to odr-padenc yet"}` : "Slide: nothing read yet")
+          : h("div", { class: "small muted" }, "Slide: not sent"),
+        u.seen ? h("div", { class: "small muted" }, `Read ${fmtAgo(u.seen)}, again every ${c.url.poll} s.`) : null));
   };
   drawStatus(d.status);
   const timer = setInterval(async () => {
@@ -3234,6 +3250,9 @@ async function nowPlayingTab(body, s) {
   const urlSlide = inp(c.url.slide, { class: "mono", disabled: ro, placeholder: "https://example.org/now/slide.jpg" }); b(c.url, "slide", urlSlide);
   const urlDls = inp(c.url.dls, { class: "mono", disabled: ro, placeholder: "https://example.org/now/dls.txt" }); b(c.url, "dls", urlDls);
   const urlPoll = inp(c.url.poll, { type: "number", min: 2, max: 600, disabled: ro }); b(c.url, "poll", urlPoll, num);
+  const urlDlsOn = toggle("Send this DLS text", dls.enabled, { disabled: ro }); b(dls, "enabled", urlDlsOn.box);
+  const urlSlOn = toggle("Send this slide", sl.enabled, { disabled: ro }); b(sl, "enabled", urlSlOn.box);
+  const urlBudget = inp(Math.round(sl.budget / 1000), { type: "number", min: 5, max: 50, disabled: ro }); urlBudget.addEventListener("input", () => { sl.budget = Number(urlBudget.value) * 1000; });
   const testOut = h("div", { class: "stack tight" });
   const inputBox = h("div", { class: "stack" });
   const drawInput = () => {
@@ -3242,8 +3261,10 @@ async function nowPlayingTab(body, s) {
     skip.placeholder = (d.default_skip[k] || []).join(", ") || "none";
     music.placeholder = (d.default_music[k] || []).join(", ") || "everything counts as a song";
     if (c.mode === "url") {
-      return put(clear(inputBox), h("p", { class: "small muted" }, "For a slide and DLS made elsewhere: the slide (JPEG/PNG, 320×240 ideally) is sent whenever it changes and passed through as it is when it already fits; the DLS file may carry odr-padenc's DL Plus parameters block."),
-        h("div", { class: "grid-2" }, field("Slide URL", urlSlide), field("DLS URL (ODR format)", urlDls)), h("div", { class: "grid-3" }, field("Check every (s)", urlPoll)));
+      return put(clear(inputBox), h("p", { class: "small muted" }, "For a slide and DLS made elsewhere: both are read every few seconds and handed to odr-padenc as they are when they change. The slide (JPEG/PNG, 320×240) is only shrunk if it is bigger than the largest slide size; the DLS file may carry odr-padenc's DL Plus block. Nothing is drawn or looked up here."),
+        h("div", { class: "grid-2" }, field("Slide URL", urlSlide), field("DLS URL (ODR format)", urlDls)),
+        h("div", { class: "grid-2" }, urlSlOn.el, urlDlsOn.el),
+        h("div", { class: "grid-3" }, field("Check every (s)", urlPoll), field("Largest slide (kB)", urlBudget, { hint: "A bigger slide is shrunk to fit. 50 kB is the most every receiver must take." })));
     }
     put(clear(inputBox),
       h("div", { class: "grid-2" }, field("Input", kind), k ? field(k === "stream" ? "Stream address" : "Address", url, { hint: hint[1] }) : h("div")),
@@ -3260,14 +3281,18 @@ async function nowPlayingTab(body, s) {
         h("div", { class: "grid-3" }, field("Ask every (s)", poll), field("Keep the last song through failures (s)", grace), field("Artist separator", sep, { hint: "\"A;B\" becomes \"A / B\"." })),
         h("div", { class: "grid-2" }, field("Not songs (skipped as the next song)", skip, { hint: "Types or playlists, comma separated." }), field("Counts as music", music, { hint: "Categories shown as songs; others get the fallback text and the station slide." })))) : null);
   };
-  kind.addEventListener("change", drawInput); mode.addEventListener("change", drawInput);
+  kind.addEventListener("change", drawInput); mode.addEventListener("change", () => { drawInput(); showForMode(); });
   drawInput();
   const testBtn = btn("Test", { icon: "play", onclick: async () => {
     put(clear(testOut), h("span", { class: "muted small" }, "Asking…"));
     try {
       const r = await api("POST", `${base}/test`, c);
       if (!r.ok) return put(clear(testOut), h("div", { class: "banner amber" }, icon("alert"), r.error));
-      if (c.mode === "url") return put(clear(testOut), h("pre", { class: "mono small" }, JSON.stringify(r, null, 1)));
+      if (c.mode === "url") return put(clear(testOut), h("div", { class: "banner green" }, icon("check"), "Both URLs answered. This is what would go out:"),
+        h("div", { class: "np-url" }, r.slide ? h("img", { class: "np-url-slide", src: r.slide.src, alt: "Slide" }) : null,
+          h("div", { class: "stack tight grow" },
+            r.dls ? h("div", null, h("div", { class: "small muted" }, "DLS"), h("b", { class: "mono" }, r.dls.text || "(empty)"), r.dls.tags.map((t) => h("span", { class: "chip tag" }, `${t.name}: ${t.text}`))) : h("div", { class: "small muted" }, "No DLS URL."),
+            r.slide ? h("div", { class: "small" }, `Slide: ${r.slide.kind.toUpperCase()}, ${fmtBytes(r.slide.size)}${r.slide.passed_through ? ", sent as it is" : `, shrunk to ${fmtBytes(r.slide.sent_size)}`}`) : h("div", { class: "small muted" }, "No slide URL."))));
       const cur = r.record.current, nx = r.record.upcoming;
       put(clear(testOut), h("div", { class: "banner green" }, icon("check"), `Answered in ${r.took} s. ${r.record.via || ""}${r.record.unsure ? ` (unsure: ${r.record.unsure})` : ""}`),
         cur ? h("div", null, h("b", null, cur.title), cur.artist ? ` · ${cur.artist}` : "", ` · ${cur.category || "no category"} → ${r.music ? "a song" : "not a song"}`, cur.remaining != null ? ` · ${Math.round(cur.remaining)} s to the next item` : " · no countdown") : h("div", { class: "muted" }, "Nothing playing."),
@@ -3397,25 +3422,41 @@ async function nowPlayingTab(body, s) {
       c.enabled = r.config.enabled; drawStatus(r.status); toast("Saved. It runs at once: no Apply needed.", "ok"); } catch (e) { /* toasted */ }
   };
   const saveRow = save ? h("div", { class: "row" }, h("span", { class: "spacer" }), btn("Save", { cls: "primary", onclick: save })) : null;
+  const delayRow = h("div", { class: "grid-3" }, field("Delay to DAB air (s)", delay, { hint: "From the playout to listeners: processing, the stream, the encoder. The text and slides change when the song is heard." }));
+  const urlInterval = inp(sl.interval, { type: "number", min: 0, max: 600, disabled: ro }); b(sl, "interval", urlInterval, num);
+  const urlRepeat = h("div", { class: "grid-3" }, field("Resend the slide every (s)", urlInterval, { hint: "For receivers that tune in later. 0 = only when it changes." }));
+  const slidesCard = h("div", { class: "card card-pad stack" }, h("h3", null, "Slides"), slOn.el, h("h4", null, "Design"), layoutsEl, credit,
+    h("div", { class: "grid-3" }, field("Colour", colour, { hint: "For the coloured designs." }), field("Background between songs", idleColour), field("Largest slide (kB)", budget, { hint: "Smaller slides reach receivers sooner. 50 kB is the most every receiver must take." })),
+    h("div", { class: "grid-3" }, field("Gap between repeats (s)", interval, { hint: "The current slide and the carousel are resent for receivers that tune in." })),
+    early.el, itunes.el, h("h4", null, "Pictures"), picBox, carEl);
+  let dlsCard;
+  const fontsBanner = d.fonts_missing.length ? h("div", { class: "banner amber" }, icon("alert"), h("span", null, `${d.fonts_missing.map((f) => f.name).join(" and ")} not uploaded: most designs are drawn in Poppins until an admin uploads them under `, h("a", { href: "#/settings" }, "Settings › Slide fonts"), ".")) : null;
+  // URL mode only hands on what the URLs give: hide the drawing, templates and timing
+  const showForMode = () => {
+    const url = c.mode === "url";
+    [slidesCard, dlsCard, delayRow, fontsBanner].forEach((x) => { if (x) x.style.display = url ? "none" : ""; });
+    urlRepeat.style.display = url ? "" : "none";
+    urlDlsOn.box.checked = dls.enabled; dlsOn.box.checked = dls.enabled; urlSlOn.box.checked = sl.enabled; slOn.box.checked = sl.enabled;
+    urlBudget.value = budget.value = Math.round(sl.budget / 1000); urlInterval.value = interval.value = sl.interval;
+    drawStatus(d.status);
+  };
   put(body, h("div", { class: "stack" },
     !d.have_pil ? h("div", { class: "banner amber" }, icon("alert"), "Slides need the Python imaging library: install python3-pil (or pip install Pillow) and restart the manager.") : null,
-    d.fonts_missing.length ? h("div", { class: "banner amber" }, icon("alert"), h("span", null, `${d.fonts_missing.map((f) => f.name).join(" and ")} not uploaded: most designs are drawn in Poppins until an admin uploads them under `, h("a", { href: "#/settings" }, "Settings › Slide fonts"), ".")) : null,
+    fontsBanner,
     statusEl,
     h("div", { class: "card card-pad stack" }, h("h3", null, "Where it comes from"), h("div", { class: "row wrap" }, enabled.el, h("span", { class: "spacer" }), mode), inputBox,
-      h("div", { class: "grid-3" }, field("Delay to DAB air (s)", delay, { hint: "From the playout to listeners: processing, the stream, the encoder. The text and slides change when the song is heard." })),
+      delayRow,
       h("div", { class: "row" }, ro ? null : testBtn, h("span", { class: "spacer" })), testOut, saveRow),
-    h("div", { class: "card card-pad stack" }, h("h3", null, "DLS text"), dlsOn.el, tpl.el, fb.el, h("div", { class: "grid-2" }, field("Jingles, ads and other items", nonmusic), h("div", { class: "field" }, h("label", null, " "), dlplus.el)),
+    dlsCard = h("div", { class: "card card-pad stack" }, h("h3", null, "DLS text"), dlsOn.el, tpl.el, fb.el, h("div", { class: "grid-2" }, field("Jingles, ads and other items", nonmusic), h("div", { class: "field" }, h("label", null, " "), dlplus.el)),
       h("h3", null, "Messages in between"), h("p", { class: "small muted" }, "Shown in turn while a song plays (studio number, website, socials). Select part of a message and tag it, so receivers can offer to call or open it. A new song always shows straight away."),
       cycleBox, h("div", { class: "grid-2" }, field("Show the song for (s)", npSecs), field("Show each message for (s)", msgSecs)),
-      d.station.dls_file ? h("p", { class: "small muted" }, "Written to ", h("span", { class: "mono" }, d.station.dls_file), ".") : h("div", { class: "banner amber" }, icon("alert"), "This station has no DLS file: set one under DLS & slides."), saveRow ? saveRow.cloneNode(true) : null),
-    h("div", { class: "card card-pad stack" }, h("h3", null, "Slides"), slOn.el, h("h4", null, "Design"), layoutsEl, credit,
-      h("div", { class: "grid-3" }, field("Colour", colour, { hint: "For the coloured designs." }), field("Background between songs", idleColour), field("Largest slide (kB)", budget, { hint: "Smaller slides reach receivers sooner. 50 kB is the most every receiver must take." })),
-      h("div", { class: "grid-3" }, field("Gap between repeats (s)", interval, { hint: "The current slide and the carousel are resent for receivers that tune in." })),
-      early.el, itunes.el, h("h4", null, "Pictures"), picBox, carEl, padBox),
+      d.station.dls_file ? h("p", { class: "small muted" }, "Written to ", h("span", { class: "mono" }, d.station.dls_file), ".") : h("div", { class: "banner amber" }, icon("alert"), "This station has no DLS file: set one under DLS & slides."),
+      save ? h("div", { class: "row" }, h("span", { class: "spacer" }), btn("Save", { cls: "primary", onclick: save })) : null),
+    slidesCard,
+    h("div", { class: "card card-pad stack" }, h("h3", null, "Sending slides"), padBox, urlRepeat),
     logEl,
     saveRow ? h("div", { class: "row" }, h("span", { class: "spacer" }), btn("Save", { cls: "primary", onclick: save })) : null));
-  // the cloned Save in the DLS card has no handler: give it one
-  body.querySelectorAll("button[data-save]").forEach((x) => { if (!x.onclick) x.onclick = save; });
+  showForMode();
 }
 
 async function slideFontsCard() {
