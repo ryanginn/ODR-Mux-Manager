@@ -123,9 +123,12 @@ def np_test(sid):
                 data = S.fetch(conf['url']['slide'], {}, R.MAX_BYTES * 40, 'image/*')
                 fitted, ext = R.fit_slide(data, conf['slides']['budget'])
                 out['slide'] = {'size': len(data), 'sent_size': len(fitted), 'kind': ext,
-                                'passed_through': fitted == data}
+                                'passed_through': fitted == data,
+                                'src': f'data:image/{"png" if ext == "png" else "jpeg"};base64,'
+                                       + base64.b64encode(fitted).decode()}
             if conf['url']['dls']:
                 out['dls_file'] = E._clean_dls(S.fetch(conf['url']['dls'], {}, 16384).decode('utf-8', 'replace'))
+                out['dls'] = E.describe_dls(out['dls_file'])
         except (S.SourceError, R.RenderError) as e:
             return jsonify(ok=False, error=str(e))
         return jsonify(out)
@@ -162,6 +165,17 @@ def np_dls_preview(sid):
     text, tags = T.finish(runs)
     return jsonify(ok=True, text=text, length=len(text),
                    tags=[{'type': c, 'name': T.TAG_NAMES.get(c, str(c)), 'text': text[s:s + l]} for c, s, l in tags])
+
+
+@bp.get('/api/stations/<sid>/nowplaying/url-slide')
+@require()
+def np_url_slide(sid):
+    """The slide last read from the slide URL, as it is sent."""
+    _pad_station(sid)
+    us = npe().url_slide(sid)
+    if not us:
+        raise ApiError('No slide read from the URL yet.', 404)
+    return send_file(io.BytesIO(us['data']), mimetype='image/png' if us['ext'] == 'png' else 'image/jpeg', max_age=0)
 
 
 @bp.get('/api/stations/<sid>/nowplaying/preview')

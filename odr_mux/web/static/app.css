@@ -672,6 +672,8 @@ button.dash-pill { cursor: pointer; }
 .np-chips .chip { cursor: pointer; border: 1px solid var(--border); background: var(--bg-2, transparent); font: inherit; font-size: 12px; padding: 2px 8px; border-radius: 999px; }
 .np-chips .chip:hover { border-color: var(--accent); }
 .np-preview { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; min-height: 1.6em; }
+.np-url { display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; }
+.np-url-slide { width: 240px; max-width: 100%; aspect-ratio: 4 / 3; object-fit: cover; border-radius: 6px; border: 1px solid var(--border); background: #000; }
 .np-preview .err { color: var(--danger, #c33); }
 .chip.tag { font-size: 11px; }
 .np-layouts { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px; }
